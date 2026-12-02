@@ -461,7 +461,7 @@ fn mangohud_mode_writes_its_own_config_and_blanks_on_disconnect() {
     t.a.set_mangohud(true);
     let conf = fs::read_to_string(t.a.mangohud_conf()).unwrap();
     assert!(t.a.mangohud_conf().starts_with(&t.dir), "next to RustyRGT's settings, never MangoHud's own");
-    assert!(conf.contains("legacy_layout=0") && conf.matches("exec=").count() == 6, "{conf}");
+    assert!(conf.contains("legacy_layout=0") && conf.matches("exec=f=").count() == 6, "{conf}");
     t.frame();
     // No frames from here: the window may never be redrawn while a game
     // covers it, so the values must keep coming from the sensor thread.
@@ -490,24 +490,28 @@ fn mangohud_size_and_position_go_into_the_config_live() {
     let mut t = T::sim("mhlook", GpuType::Rdna3);
     t.a.mon.mh_dir = t.dir.join("mh");
     // Set while off: remembered, written when mode is switched on.
-    t.a.set_mangohud_look(Look { scale: Some(1.5), position: None });
+    t.a.set_mangohud_look(Look { scale: Some(1.5), ..Default::default() });
     assert!(!t.a.mangohud_conf().exists());
     t.a.set_mangohud(true);
     let path = t.a.mangohud_conf();
     let conf = || fs::read_to_string(&path).unwrap();
     assert!(conf().contains("font_scale=1.5\n") && !conf().contains("position="), "{}", conf());
     // While on, every change rewrites the config straight away.
-    t.a.set_mangohud_look(Look { scale: Some(0.75), position: Some("bottom-right".into()) });
+    t.a.set_mangohud_look(Look { scale: Some(0.75), position: Some("bottom-right".into()), ..Default::default() });
     assert!(conf().contains("font_scale=0.75\nposition=bottom-right\n"), "{}", conf());
     // Invalid input is rejected and changes nothing.
-    for bad in [Look { scale: Some(0.0), position: None }, Look { scale: None, position: Some("nowhere".into()) }] {
+    for bad in [Look { scale: Some(0.0), ..Default::default() }, Look { position: Some("nowhere".into()), ..Default::default() }] {
         t.a.set_mangohud_look(bad);
         assert!(conf().contains("font_scale=0.75\nposition=bottom-right\n"));
     }
-    assert_eq!(t.a.cfg.mangohud_look(), Look { scale: Some(0.75), position: Some("bottom-right".into()) });
+    assert_eq!(t.a.cfg.mangohud_look(), Look { scale: Some(0.75), position: Some("bottom-right".into()), ..Default::default() });
     // Back to the user's own config: the keys go.
+    // Corrected power under the GPU row; MangoHud's own power off.
+    t.a.set_mangohud_look(Look { power_in_gpu: true, ..Default::default() });
+    assert!(conf().contains("gpu_power=0\ngpu_stats\ncustom_text=Board power\n"), "{}", conf());
+    assert_eq!(conf().matches("custom_text=Board power").count(), 1);
     t.a.set_mangohud_look(Look::default());
-    assert!(!conf().contains("font_scale") && !conf().contains("position="), "{}", conf());
+    assert!(!conf().contains("font_scale") && !conf().contains("position=") && !conf().contains("gpu_power"), "{}", conf());
     assert_eq!(t.a.cfg.mangohud_look(), Look::default());
     t.frame();
     t.a.set_mangohud(false);

@@ -75,6 +75,9 @@ pub struct Look {
     pub scale: Option<f64>,
     /// One of POSITIONS.
     pub position: Option<String>,
+    /// Corrected board power goes right under MangoHud's own GPU row, and
+    /// MangoHud's uncorrected GPU power is switched off.
+    pub power_in_gpu: bool,
 }
 
 impl Look {
@@ -95,7 +98,9 @@ impl Look {
 
     /// The keys this look sets, so the user's lines for them are dropped.
     fn sets(&self, key: &str) -> bool {
-        (key == "font_scale" && self.scale.is_some()) || (key == "position" && self.position.is_some())
+        (key == "font_scale" && self.scale.is_some())
+            || (key == "position" && self.position.is_some())
+            || (key == "gpu_power" && self.power_in_gpu)
     }
 }
 
@@ -105,15 +110,60 @@ pub fn scale_text(s: f64) -> String {
     t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The RustyRGT part of the config.
+/// Empty cells that finish a label/value row, so the next item starts on a
+/// row of its own. MangoHud lays items out in a table (`table_columns`,
+/// default 3) and each custom_text or exec takes one cell.
+pub fn fillers(user: Option<&str>) -> usize {
+    let mut cols = 3usize;
+    let mut horizontal = false;
+    for l in user.unwrap_or("").lines() {
+        if l.trim() == BEGIN {
+            break;
+        }
+        let (k, v) = l.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((l.trim(), ""));
+        match k {
+            "table_columns" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    cols = n.clamp(1, 64);
+                }
+            }
+            "horizontal" => horizontal = v != "0",
+            _ => {}
+        }
+    }
+    if horizontal { 0 } else { cols.saturating_sub(2) }
+}
+
+/// One label and value row: the value is read from `dir/name`.
+fn row(dir: &Path, name: &str, label: &str, fillers: usize) -> String {
+    let p = dir.join(name).display().to_string().replace('\'', "'\\''");
+    // Older than 5 s means RustyRGT stopped or crashed: show "-", never a stale value.
+    let mut s = format!("custom_text={label}\nexec=f='{p}'; [ $(( $(date +%s) - $(stat -c %Y \"$f\" 2>/dev/null || echo 0) )) -lt 5 ] && cat \"$f\" || echo -\n");
+    s.push_str(&"exec=:\n".repeat(fillers));
+    s
+}
+
+/// The RustyRGT part of the config, for MangoHud's default 3 columns.
 pub fn config_lines(dir: &Path) -> String {
+    block(dir, 1, false)
+}
+
+fn block(dir: &Path, fillers: usize, skip_power: bool) -> String {
     let mut s = format!("{BEGIN}\n# Needs RustyRGT running, connected, with MangoHud mode on.\n");
     for (name, label) in FIELDS {
-        let p = dir.join(name).display().to_string().replace('\'', "'\\''");
-        // Older than 5 s means RustyRGT stopped or crashed: show "-", never a stale value.
-        s.push_str(&format!("custom_text={label}\nexec=f='{p}'; [ $(( $(date +%s) - $(stat -c %Y \"$f\" 2>/dev/null || echo 0) )) -lt 5 ] && cat \"$f\" || echo -\n"));
+        if !(skip_power && name == "power") {
+            s.push_str(&row(dir, name, label, fillers));
+        }
     }
     s
+}
+
+/// Whether a config line switches MangoHud's GPU row on.
+fn gpu_row_on(l: &str) -> bool {
+    match l.split_once('=') {
+        Some((k, v)) => k.trim() == "gpu_stats" && v.trim() != "0",
+        None => l.trim() == "gpu_stats",
+    }
 }
 
 /// The whole config: the user's own lines (if any), then RustyRGT's.
@@ -123,6 +173,10 @@ pub fn config_lines(dir: &Path) -> String {
 pub fn config(user: Option<&str>, dir: &Path, look: &Look) -> String {
     let mut s = String::from("# Written by RustyRGT. It is rewritten when MangoHud mode is switched on;\n\
         # edit ~/.config/MangoHud/MangoHud.conf instead and switch MangoHud mode off and on.\n");
+    let fill = fillers(user);
+    // With power_in_gpu, corrected power goes right after the GPU row, or
+    // first in RustyRGT's part (with a GPU row) if the user has none.
+    let mut power_placed = !look.power_in_gpu;
     if let Some(u) = user {
         s.push_str("# From your MangoHud.conf:\n");
         for l in u.lines() {
@@ -134,16 +188,27 @@ pub fn config(user: Option<&str>, dir: &Path, look: &Look) -> String {
                 s.push_str(l);
                 s.push('\n');
             }
+            if !power_placed && gpu_row_on(l) {
+                s.push_str(&row(dir, "power", "Board power", fill));
+                power_placed = true;
+            }
         }
     }
     s.push_str("legacy_layout=0\n");
+    if look.power_in_gpu {
+        s.push_str("gpu_power=0\n");
+        if !power_placed {
+            s.push_str("gpu_stats\n");
+            s.push_str(&row(dir, "power", "Board power", fill));
+        }
+    }
     if let Some(v) = look.scale {
         s.push_str(&format!("font_scale={}\n", scale_text(v)));
     }
     if let Some(p) = &look.position {
         s.push_str(&format!("position={p}\n"));
     }
-    s.push_str(&config_lines(dir));
+    s.push_str(&block(dir, fill, look.power_in_gpu));
     s
 }
 
@@ -189,7 +254,7 @@ mod tests {
         assert!(!d.join(".power.tmp").exists());
         let c = config_lines(Path::new("/run/user/1000/it's"));
         assert!(c.contains("custom_text=Board power\nexec=f='/run/user/1000/it'\\''s/power'; "), "{c}");
-        assert_eq!(c.matches("exec=").count(), 6);
+        assert_eq!((c.matches("exec=f=").count(), c.matches("exec=:\n").count()), (6, 6), "one filler per row at 3 columns");
         // The user's lines are kept, their layout switched to one exec works with.
         let user = "fps\nframetime\nlegacy_layout=1\nposition=top-right\n";
         let full = config(Some(user), Path::new("/r"), &Look::default());
@@ -218,12 +283,12 @@ mod tests {
         let user = "font_scale=0.8\nposition = top-left\nfps\n";
         let keep = config(Some(user), Path::new("/r"), &Look::default());
         assert!(keep.contains("font_scale=0.8\nposition = top-left\nfps\n"), "unset: theirs stays");
-        let look = Look { scale: Some(1.2000000000000002), position: Some("bottom-right".into()) };
+        let look = Look { scale: Some(1.2000000000000002), position: Some("bottom-right".into()), ..Default::default() };
         let c = config(Some(user), Path::new("/r"), &look);
         assert!(!c.contains("0.8") && !c.contains("top-left"), "{c}");
         assert!(c.contains("fps\nlegacy_layout=0\nfont_scale=1.2\nposition=bottom-right\n"), "{c}");
         assert_eq!(c.matches("font_scale").count(), 1);
-        let only = config(Some(user), Path::new("/r"), &Look { scale: Some(2.0), position: None });
+        let only = config(Some(user), Path::new("/r"), &Look { scale: Some(2.0), ..Default::default() });
         assert!(only.contains("position = top-left") && only.contains("font_scale=2\n"), "{only}");
         // Invalid looks are refused and nothing is written.
         let d = std::env::temp_dir().join(format!("rgt-mh-look-{}", std::process::id()));
@@ -233,6 +298,38 @@ mod tests {
         }
         assert!(!d.join("m.conf").exists());
         assert_eq!((scale_text(1.0), scale_text(0.75), scale_text(1.25)), ("1".into(), "0.75".into(), "1.25".into()));
+    }
+
+    #[test]
+    fn power_goes_under_the_gpu_row_and_rows_are_filled() {
+        let on = Look { power_in_gpu: true, ..Default::default() };
+        let user = "fps\ngpu_stats\ngpu_temp\ngpu_power\ngpu_power_limit\ncpu_stats\n";
+        let c = config(Some(user), Path::new("/r"), &on);
+        // Right after the GPU row, its row finished with one empty cell (3 columns).
+        assert!(c.contains("gpu_stats\ncustom_text=Board power\nexec=f='/r/power'; "), "{c}");
+        assert!(c.contains("|| echo -\nexec=:\ngpu_temp"), "{c}");
+        // MangoHud's uncorrected power is off, and power is not shown twice.
+        assert!(!c.lines().any(|l| l == "gpu_power") && c.contains("legacy_layout=0\ngpu_power=0\n"), "{c}");
+        assert_eq!(c.matches("custom_text=Board power").count(), 1);
+        assert!(c.contains("custom_text=Hotspot"));
+        // No GPU row in the user's config (or gpu_stats=0): one is added, with power under it.
+        for u in [None, Some("fps\ngpu_stats=0\n")] {
+            let c = config(u, Path::new("/r"), &on);
+            assert!(c.contains("gpu_power=0\ngpu_stats\ncustom_text=Board power\n"), "{c}");
+            assert_eq!(c.matches("custom_text=Board power").count(), 1);
+        }
+        // Off: power stays with RustyRGT's lines and MangoHud's power is left alone.
+        let off = config(Some(user), Path::new("/r"), &Look::default());
+        assert!(off.contains("gpu_stats\ngpu_temp\ngpu_power\n") && !off.contains("gpu_power=0"), "{off}");
+        // Filler cells follow the user's table_columns; none when horizontal.
+        assert_eq!(fillers(None), 1);
+        assert_eq!(fillers(Some("table_columns=5\n")), 3);
+        assert_eq!(fillers(Some("table_columns = 2\n")), 0);
+        assert_eq!(fillers(Some("table_columns=1\n")), 0);
+        assert_eq!(fillers(Some("table_columns=x\n")), 1);
+        assert_eq!(fillers(Some("table_columns=4\nhorizontal\n")), 0);
+        let c5 = config(Some("table_columns=5\n"), Path::new("/r"), &Look::default());
+        assert_eq!(c5.matches("exec=:\n").count(), 6 * 3);
     }
 
     #[test]

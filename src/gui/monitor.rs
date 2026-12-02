@@ -874,6 +874,7 @@ impl App {
         }
         self.save_cfg("mangohud_scale", look.scale.map(|s| json!(s)).unwrap_or(serde_json::Value::Null));
         self.save_cfg("mangohud_position", look.position.as_ref().map(|p| json!(p)).unwrap_or(serde_json::Value::Null));
+        self.save_cfg("mangohud_power_in_gpu", json!(look.power_in_gpu));
         if self.cfg.flag("mangohud_feed") {
             self.write_mangohud_conf();
         }
@@ -914,6 +915,11 @@ impl App {
                 }
             });
         });
+        done |= ui.checkbox(&mut look.power_in_gpu, "Corrected power in MangoHud's GPU section")
+            .on_hover_text("Shows corrected board power on the row right under MangoHud's GPU row and switches off \
+                MangoHud's own GPU power, which is the uncorrected reading. MangoHud has no way to put a \
+                value inside the GPU row itself.")
+            .changed();
         if done && look != now {
             self.set_mangohud_look(look);
         }

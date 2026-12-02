@@ -16,6 +16,11 @@ Fixes from the first test on a real card.
 - MangoHud size and position can be set in RustyRGT (Settings, and the MangoHud box on Monitor). They go into
   RustyRGT's MangoHud config as font_scale and position, replacing those lines from your MangoHud.conf; "Your
   config" keeps yours. A running game's MangoHud reloads the change straight away.
+- New MangoHud setting "Corrected power in MangoHud's GPU section": corrected board power goes on the row right
+  under MangoHud's GPU row, and MangoHud's own (uncorrected) GPU power is switched off. MangoHud cannot put an
+  outside value inside the GPU row itself.
+- RustyRGT's MangoHud lines now fill each table row, so every label sits next to its value with the next item on
+  a new row (follows your table_columns).
 
 ## 0.2.0-alpha.1 (2026-12-02): major version change
 

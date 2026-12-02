@@ -63,7 +63,7 @@ impl Settings {
     pub fn mangohud_look(&self) -> crate::mangohud::Look {
         let scale = self.v.get("mangohud_scale").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0);
         let position = self.text("mangohud_position").filter(|p| crate::mangohud::POSITIONS.contains(&p.as_str()));
-        crate::mangohud::Look { scale, position }
+        crate::mangohud::Look { scale, position, power_in_gpu: self.flag("mangohud_power_in_gpu") }
     }
 
     pub fn stock_igain(&self, r: Rail) -> Option<u16> {
