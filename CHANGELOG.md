@@ -13,6 +13,9 @@ Fixes from the first test on a real card.
 - GPU sensors are read as often as the card puts out new values (measured, up to 20 Hz, checked again every
   15 s) instead of at the VRM rail rate. The setting is now called "VRM rail rate" and only affects I2C reads.
 - Card and Settings pages stack their boxes in narrow windows and wrap long values instead of overflowing.
+- MangoHud size and position can be set in RustyRGT (Settings, and the MangoHud box on Monitor). They go into
+  RustyRGT's MangoHud config as font_scale and position, replacing those lines from your MangoHud.conf; "Your
+  config" keeps yours. A running game's MangoHud reloads the change straight away.
 
 ## 0.2.0-alpha.1 (2026-12-02): major version change
 

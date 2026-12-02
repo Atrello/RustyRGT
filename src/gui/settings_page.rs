@@ -134,12 +134,14 @@ impl App {
             ui.columns(2, |c| {
                 let (l, r) = c.split_at_mut(1);
                 self.general_box(&mut l[0], p);
+                self.mangohud_box(&mut l[0], p);
                 self.firmware_box(&mut l[0], p);
                 self.correction_box(&mut r[0], p);
                 self.about_box(&mut r[0], p);
             });
         } else {
             self.general_box(ui, p);
+            self.mangohud_box(ui, p);
             self.correction_box(ui, p);
             self.firmware_box(ui, p);
             self.about_box(ui, p);
@@ -206,6 +208,17 @@ impl App {
                     }
                 }
             });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn mangohud_box(&mut self, ui: &mut egui::Ui, p: Pal) {
+        style::box_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::label(ui, "MangoHud");
+            self.mangohud_look_ui(ui);
+            style::muted(ui, "Used by MangoHud mode (Monitor page). \"Your config\" keeps what your MangoHud.conf says. \
+                Changes show in a running game straight away.");
         });
         ui.add_space(4.0);
     }

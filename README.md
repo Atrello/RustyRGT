@@ -45,6 +45,7 @@ GPU telemetry only, read-only, at the Monitor rate set in Settings.
   inside games through MangoHud. RustyRGT writes its own MangoHud config (a copy of your MangoHud.conf plus its
   lines) next to its settings; start games with the launch option it gives, e.g.
   `MANGOHUD_CONFIGFILE="$HOME/.config/rgt/mangohud.conf" mangohud %command%`. Values older than 5 s show "-".
+  HUD size and position are set in Settings (MangoHud) and change in a running game straight away.
 
 ## Differences from RGT.py
 

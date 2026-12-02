@@ -63,6 +63,48 @@ pub fn write(dir: &Path, values: &[Option<String>; 6]) -> Result<(), String> {
 
 const BEGIN: &str = "# --- RustyRGT ---";
 
+/// The positions MangoHud accepts for `position=`.
+pub const POSITIONS: [&str; 8] =
+    ["top-left", "top-center", "top-right", "middle-left", "middle-right", "bottom-left", "bottom-center", "bottom-right"];
+
+/// How the HUD looks, set in RustyRGT. None keeps what the user's own
+/// MangoHud.conf says (or MangoHud's default).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// MangoHud's `font_scale`: 1.0 is normal size. Must be finite and above 0.
+    pub scale: Option<f64>,
+    /// One of POSITIONS.
+    pub position: Option<String>,
+}
+
+impl Look {
+    /// Rejects what MangoHud cannot use, rather than writing it.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(s) = self.scale {
+            if !s.is_finite() || s <= 0.0 {
+                return Err(format!("MangoHud scale {s} is not a size above 0"));
+            }
+        }
+        if let Some(p) = &self.position {
+            if !POSITIONS.contains(&p.as_str()) {
+                return Err(format!("\"{p}\" is not a MangoHud position"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys this look sets, so the user's lines for them are dropped.
+    fn sets(&self, key: &str) -> bool {
+        (key == "font_scale" && self.scale.is_some()) || (key == "position" && self.position.is_some())
+    }
+}
+
+/// Scale as written to the config: no float noise like 1.2000000000000002.
+pub fn scale_text(s: f64) -> String {
+    let t = format!("{s:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// The RustyRGT part of the config.
 pub fn config_lines(dir: &Path) -> String {
     let mut s = format!("{BEGIN}\n# Needs RustyRGT running, connected, with MangoHud mode on.\n");
@@ -76,8 +118,9 @@ pub fn config_lines(dir: &Path) -> String {
 
 /// The whole config: the user's own lines (if any), then RustyRGT's.
 /// `exec` only works with legacy_layout=0, so the user's legacy_layout line
-/// is replaced; anything RustyRGT wrote before is dropped.
-pub fn config(user: Option<&str>, dir: &Path) -> String {
+/// is replaced, as are their font_scale and position lines when `look` sets
+/// them; anything RustyRGT wrote before is dropped.
+pub fn config(user: Option<&str>, dir: &Path, look: &Look) -> String {
     let mut s = String::from("# Written by RustyRGT. It is rewritten when MangoHud mode is switched on;\n\
         # edit ~/.config/MangoHud/MangoHud.conf instead and switch MangoHud mode off and on.\n");
     if let Some(u) = user {
@@ -86,13 +129,20 @@ pub fn config(user: Option<&str>, dir: &Path) -> String {
             if l.trim() == BEGIN {
                 break;
             }
-            if !l.trim_start().starts_with("legacy_layout") {
+            let key = l.split('=').next().unwrap_or("").trim();
+            if key != "legacy_layout" && !look.sets(key) {
                 s.push_str(l);
                 s.push('\n');
             }
         }
     }
     s.push_str("legacy_layout=0\n");
+    if let Some(v) = look.scale {
+        s.push_str(&format!("font_scale={}\n", scale_text(v)));
+    }
+    if let Some(p) = &look.position {
+        s.push_str(&format!("position={p}\n"));
+    }
     s.push_str(&config_lines(dir));
     s
 }
@@ -104,14 +154,16 @@ pub fn user_config_path() -> Option<PathBuf> {
     Some(base.join("MangoHud/MangoHud.conf"))
 }
 
-/// Writes RustyRGT's config to `path`, replacing it in one step.
-pub fn write_config(path: &Path, user: Option<&str>, dir: &Path) -> Result<(), String> {
+/// Writes RustyRGT's config to `path`, replacing it in one step. A running
+/// MangoHud sees the replacement and reloads it, so changes show in-game.
+pub fn write_config(path: &Path, user: Option<&str>, dir: &Path, look: &Look) -> Result<(), String> {
+    look.check()?;
     let e = |x: std::io::Error| format!("{}: {x}", path.display());
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(e)?;
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, config(user, dir)).map_err(e)?;
+    fs::write(&tmp, config(user, dir, look)).map_err(e)?;
     fs::rename(&tmp, path).map_err(e)
 }
 
@@ -140,14 +192,14 @@ mod tests {
         assert_eq!(c.matches("exec=").count(), 6);
         // The user's lines are kept, their layout switched to one exec works with.
         let user = "fps\nframetime\nlegacy_layout=1\nposition=top-right\n";
-        let full = config(Some(user), Path::new("/r"));
+        let full = config(Some(user), Path::new("/r"), &Look::default());
         assert!(full.contains("fps\nframetime\nposition=top-right\nlegacy_layout=0\n"), "{full}");
         assert!(!full.contains("legacy_layout=1"));
         // Feeding our own output back in never doubles the RustyRGT part.
-        assert_eq!(config(Some(&full), Path::new("/r")).matches(BEGIN).count(), 1);
-        assert!(config(None, Path::new("/r")).starts_with("# Written by RustyRGT"));
+        assert_eq!(config(Some(&full), Path::new("/r"), &Look::default()).matches(BEGIN).count(), 1);
+        assert!(config(None, Path::new("/r"), &Look::default()).starts_with("# Written by RustyRGT"));
         let cp = d.join("conf/mangohud.conf");
-        write_config(&cp, Some(user), Path::new("/r")).unwrap();
+        write_config(&cp, Some(user), Path::new("/r"), &Look::default()).unwrap();
         assert!(fs::read_to_string(&cp).unwrap().contains("exec=f='/r/clock'; "));
         // The exec line itself, run by a shell: fresh file shows, old file shows "-".
         let line = config_lines(&d);
@@ -159,6 +211,28 @@ mod tests {
         assert_eq!(run(), "-\n");
         assert_eq!(launch_option(Path::new("/h/.config/rgt/mangohud.conf")), "MANGOHUD_CONFIGFILE='/h/.config/rgt/mangohud.conf' mangohud %command%");
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn look_replaces_the_users_scale_and_position() {
+        let user = "font_scale=0.8\nposition = top-left\nfps\n";
+        let keep = config(Some(user), Path::new("/r"), &Look::default());
+        assert!(keep.contains("font_scale=0.8\nposition = top-left\nfps\n"), "unset: theirs stays");
+        let look = Look { scale: Some(1.2000000000000002), position: Some("bottom-right".into()) };
+        let c = config(Some(user), Path::new("/r"), &look);
+        assert!(!c.contains("0.8") && !c.contains("top-left"), "{c}");
+        assert!(c.contains("fps\nlegacy_layout=0\nfont_scale=1.2\nposition=bottom-right\n"), "{c}");
+        assert_eq!(c.matches("font_scale").count(), 1);
+        let only = config(Some(user), Path::new("/r"), &Look { scale: Some(2.0), position: None });
+        assert!(only.contains("position = top-left") && only.contains("font_scale=2\n"), "{only}");
+        // Invalid looks are refused and nothing is written.
+        let d = std::env::temp_dir().join(format!("rgt-mh-look-{}", std::process::id()));
+        for bad in [Look { scale: Some(0.0), ..Default::default() }, Look { scale: Some(f64::NAN), ..Default::default() },
+            Look { scale: Some(-1.0), ..Default::default() }, Look { position: Some("left".into()), ..Default::default() }] {
+            assert!(write_config(&d.join("m.conf"), None, Path::new("/r"), &bad).is_err(), "{bad:?}");
+        }
+        assert!(!d.join("m.conf").exists());
+        assert_eq!((scale_text(1.0), scale_text(0.75), scale_text(1.25)), ("1".into(), "0.75".into(), "1.25".into()));
     }
 
     #[test]

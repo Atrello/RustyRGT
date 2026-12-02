@@ -58,6 +58,14 @@ impl Settings {
         self.v.get("correct_power_current").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// MangoHud size and position chosen in RustyRGT; anything invalid in
+    /// the file is ignored, so the user's own MangoHud.conf value is kept.
+    pub fn mangohud_look(&self) -> crate::mangohud::Look {
+        let scale = self.v.get("mangohud_scale").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0);
+        let position = self.text("mangohud_position").filter(|p| crate::mangohud::POSITIONS.contains(&p.as_str()));
+        crate::mangohud::Look { scale, position }
+    }
+
     pub fn stock_igain(&self, r: Rail) -> Option<u16> {
         let n = self.v.get("stock_igain")?.get(r.key())?.as_u64()?;
         u16::try_from(n).ok().filter(|n| (1..=2047).contains(n))

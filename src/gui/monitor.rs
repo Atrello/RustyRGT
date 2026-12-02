@@ -840,12 +840,8 @@ impl App {
     /// copy of the user's) and starts feeding values. Off: shows "-".
     pub(crate) fn set_mangohud(&mut self, on: bool) {
         if on {
-            let user = rgt::mangohud::user_config_path().and_then(|p| std::fs::read_to_string(p).ok());
-            if let Err(e) = rgt::mangohud::write_config(&self.mangohud_conf(), user.as_deref(), &self.mon.mh_dir) {
-                self.log.push(Level::Error, format!("Cannot write the MangoHud config: {e}"));
-                return;
-            }
-            let from = if user.is_some() { ", with your MangoHud.conf copied in" } else { "" };
+            let Some(user) = self.write_mangohud_conf() else { return };
+            let from = if user { ", with your MangoHud.conf copied in" } else { "" };
             self.log.push(Level::Info, format!("MangoHud mode on. Config written to {}{from}.", self.mangohud_conf().display()));
         } else {
             self.blank_mangohud();
@@ -853,6 +849,74 @@ impl App {
         }
         self.save_cfg("mangohud_feed", json!(on));
         self.sync_mangohud();
+    }
+
+    /// Writes RustyRGT's MangoHud config with the chosen size and position.
+    /// Some(whether the user's MangoHud.conf was copied in), None on error.
+    fn write_mangohud_conf(&mut self) -> Option<bool> {
+        let user = rgt::mangohud::user_config_path().and_then(|p| std::fs::read_to_string(p).ok());
+        let look = self.cfg.mangohud_look();
+        match rgt::mangohud::write_config(&self.mangohud_conf(), user.as_deref(), &self.mon.mh_dir, &look) {
+            Ok(()) => Some(user.is_some()),
+            Err(e) => {
+                self.log.push(Level::Error, format!("Cannot write the MangoHud config: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Saves a new MangoHud size and position. With MangoHud mode on the
+    /// config is rewritten, and a running game's MangoHud reloads it.
+    pub(crate) fn set_mangohud_look(&mut self, look: rgt::mangohud::Look) {
+        if let Err(e) = look.check() {
+            self.log.push(Level::Error, e);
+            return;
+        }
+        self.save_cfg("mangohud_scale", look.scale.map(|s| json!(s)).unwrap_or(serde_json::Value::Null));
+        self.save_cfg("mangohud_position", look.position.as_ref().map(|p| json!(p)).unwrap_or(serde_json::Value::Null));
+        if self.cfg.flag("mangohud_feed") {
+            self.write_mangohud_conf();
+        }
+    }
+
+    /// MangoHud size and position controls.
+    pub(crate) fn mangohud_look_ui(&mut self, ui: &mut egui::Ui) {
+        let now = self.cfg.mangohud_look();
+        let mut look = now.clone();
+        let mut done = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Size");
+            let shown = look.scale.map(|s| format!("{}x", rgt::mangohud::scale_text(s))).unwrap_or_else(|| "Your config".into());
+            egui::ComboBox::from_id_salt("mh_scale").width(110.0).selected_text(shown).show_ui(ui, |ui| {
+                done |= ui.selectable_value(&mut look.scale, None, "Your config")
+                    .on_hover_text("Whatever your MangoHud.conf says, else MangoHud's normal size").changed();
+                for v in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                    done |= ui.selectable_value(&mut look.scale, Some(v), format!("{}x", rgt::mangohud::scale_text(v))).changed();
+                }
+            });
+            if let Some(s) = look.scale.as_mut() {
+                let r = ui.add(egui::DragValue::new(s).speed(0.01).range(0.1..=f64::MAX).max_decimals(2).suffix("x"))
+                    .on_hover_text("Drag or type any size");
+                done |= r.changed();
+            }
+            ui.add_space(8.0);
+            ui.label("Position");
+            let name = |p: &str| {
+                let mut c = p.replace('-', " ");
+                c[..1].make_ascii_uppercase();
+                c
+            };
+            let shown = look.position.as_deref().map(name).unwrap_or_else(|| "Your config".into());
+            egui::ComboBox::from_id_salt("mh_pos").width(130.0).selected_text(shown).show_ui(ui, |ui| {
+                done |= ui.selectable_value(&mut look.position, None, "Your config").changed();
+                for p in rgt::mangohud::POSITIONS {
+                    done |= ui.selectable_value(&mut look.position, Some(p.to_string()), name(p)).changed();
+                }
+            });
+        });
+        if done && look != now {
+            self.set_mangohud_look(look);
+        }
     }
 
     /// RustyRGT's own MangoHud config, next to its settings.
@@ -885,7 +949,9 @@ impl App {
                     open_path(&self.mangohud_conf());
                 }
             });
-            style::muted(ui, "Keep RustyRGT open and connected while you play. Without it the lines show \"-\". \
+            self.mangohud_look_ui(ui);
+            style::muted(ui, "Size and position change in-game straight away. \
+                Keep RustyRGT open and connected while you play. Without it the lines show \"-\". \
                 Changed your own MangoHud.conf? Switch MangoHud mode off and on to copy it in again.");
         });
     }

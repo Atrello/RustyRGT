@@ -483,3 +483,32 @@ fn mangohud_mode_writes_its_own_config_and_blanks_on_disconnect() {
     t.a.set_mangohud(false);
     assert!(!t.a.cfg.flag("mangohud_feed"));
 }
+
+#[test]
+fn mangohud_size_and_position_go_into_the_config_live() {
+    use rgt::mangohud::Look;
+    let mut t = T::sim("mhlook", GpuType::Rdna3);
+    t.a.mon.mh_dir = t.dir.join("mh");
+    // Set while off: remembered, written when mode is switched on.
+    t.a.set_mangohud_look(Look { scale: Some(1.5), position: None });
+    assert!(!t.a.mangohud_conf().exists());
+    t.a.set_mangohud(true);
+    let path = t.a.mangohud_conf();
+    let conf = || fs::read_to_string(&path).unwrap();
+    assert!(conf().contains("font_scale=1.5\n") && !conf().contains("position="), "{}", conf());
+    // While on, every change rewrites the config straight away.
+    t.a.set_mangohud_look(Look { scale: Some(0.75), position: Some("bottom-right".into()) });
+    assert!(conf().contains("font_scale=0.75\nposition=bottom-right\n"), "{}", conf());
+    // Invalid input is rejected and changes nothing.
+    for bad in [Look { scale: Some(0.0), position: None }, Look { scale: None, position: Some("nowhere".into()) }] {
+        t.a.set_mangohud_look(bad);
+        assert!(conf().contains("font_scale=0.75\nposition=bottom-right\n"));
+    }
+    assert_eq!(t.a.cfg.mangohud_look(), Look { scale: Some(0.75), position: Some("bottom-right".into()) });
+    // Back to the user's own config: the keys go.
+    t.a.set_mangohud_look(Look::default());
+    assert!(!conf().contains("font_scale") && !conf().contains("position="), "{}", conf());
+    assert_eq!(t.a.cfg.mangohud_look(), Look::default());
+    t.frame();
+    t.a.set_mangohud(false);
+}
