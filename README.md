@@ -40,10 +40,10 @@ enables it and has never been used.
 - PAGE is read back after every select, checked again after the access, then returned to 0 and checked.
 - Controllers are identified with pure reads first. A PAGE left over from a killed run is reported and reset.
 - 0xFFFF is refused; values used for a write must read the same twice.
-- Steps of at most 25 mV / 16 IGain / 4 load-line, each read back twice.
+- Each setting is changed by exactly one write of exactly the value asked for, then read back twice.
 - After a failed transfer during a write, nothing but PAGE=0 is sent and the connection refuses further use.
-- Limits: at most +50 mV; gains within 10% of this card's saved stock (`rgt stock save`, once, never overwritten).
-- Cautions need their own confirmation or `--accept-cautions`; `--yes` does not cover them.
+- Ranges are RGT.py's, unchanged: full control. Risky values get a warning that never blocks. A value that does not
+  fit its field is refused, never masked or clamped.
 - Exclusive lock on the I2C device; writes also refuse if another visible program has it open.
 - Ctrl-C/TERM/HUP finish the current access, undo a partial apply and leave PAGE at 0.
 - Journal line on disk before each data write; backups are fsynced and never overwritten.

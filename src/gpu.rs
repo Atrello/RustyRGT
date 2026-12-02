@@ -271,55 +271,61 @@ impl Setting {
     }
 }
 
-/// Hard limits. A value outside them is refused, never clamped. Tighter than
-/// RGT.py: at most +50 mV, and gains within 10% of this card's stock value.
+/// RGT.py's ranges, unchanged. Risky values are the user's choice; these only
+/// stop values the fields cannot hold or RGT never offered.
 pub fn vid_limits(rail: Rail) -> (i32, i32) {
     match rail {
-        Rail::Gfx => (-80, 50),
-        Rail::Mem => (-150, 50),
-        Rail::Soc | Rail::Ddci | Rail::Usr => (-100, 50),
+        Rail::Gfx => (-80, 400),
+        Rail::Mem => (-150, 145),
+        Rail::Soc | Rail::Ddci | Rail::Usr => (-100, 100),
     }
 }
 
-pub const GAIN_WINDOW_PERCENT: u32 = 10;
+pub const IGAIN_RANGE: (u16, u16) = (1, 2047);
+pub const LL_RANGE: (u16, u16) = (0, 255);
 
-/// Allowed window for a gain field, from the stock field.
-pub fn gain_window(kind: Kind, stock: u16) -> (u16, u16) {
-    let max = if kind == Kind::IGain { pmbus::IGAIN_MASK } else { pmbus::LL_MASK } as u32;
-    let (st, d) = (stock as u32, stock as u32 * GAIN_WINDOW_PERCENT / 100);
-    ((st - d).max(1) as u16, (st + d).min(max) as u16)
-}
-
-/// A value that is legal but deserves an explicit confirmation.
+/// Shown to the user. Never blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caution(pub String);
 
 /// Validate a user value (mV for VID, raw field for gains). `stock` is the
-/// stock *field*; gains cannot be validated without it.
+/// stock *field*, only used to word warnings.
 pub fn validate(setting: Setting, value: i64, stock: Option<u16>) -> Result<(u16, Vec<Caution>), String> {
     let mut cautions = Vec::new();
     let mut warn = |t: &str| cautions.push(Caution(format!("{}: {t}", setting.label())));
+    let range = |(lo, hi): (u16, u16)| (lo as i64, hi as i64);
+    let (lo, hi) = match setting.kind() {
+        Kind::Vid => {
+            let (l, h) = vid_limits(setting.rail);
+            (l as i64, h as i64)
+        }
+        Kind::IGain => range(IGAIN_RANGE),
+        Kind::LlGain => range(LL_RANGE),
+    };
+    if value < lo || value > hi {
+        return Err(format!("{}: {value} is outside {lo}..{hi}", setting.label()));
+    }
     let field = match setting.kind() {
         Kind::Vid => {
-            let (lo, hi) = vid_limits(setting.rail);
-            if value < lo as i64 || value > hi as i64 || value % 5 != 0 {
-                return Err(format!("{}: {value} mV must be {lo}..{hi} in 5 mV steps", setting.label()));
+            if value % 5 != 0 {
+                return Err(format!("{}: {value} mV is not a multiple of 5 mV", setting.label()));
             }
             if value > 0 {
                 warn("raises voltage");
             }
             pmbus::vid_mv_to_field(value as i32)
         }
-        kind => {
-            let st = stock.ok_or_else(|| format!("{}: no stock value saved for this card", setting.label()))?;
-            let (lo, hi) = gain_window(kind, st);
-            if value < lo as i64 || value > hi as i64 {
-                return Err(format!("{}: {value} must be {lo}..{hi} (stock {st} +/-{GAIN_WINDOW_PERCENT}%)", setting.label()));
+        Kind::IGain => {
+            if stock.is_some_and(|s| value < s as i64) {
+                warn("below stock, so the card may under-report current and weaken its protection");
             }
-            if value < st as i64 {
-                warn("below stock, so the card may under-report current");
-            } else if value > st as i64 {
-                warn("above stock");
+            value as u16
+        }
+        Kind::LlGain => {
+            if value == 0 {
+                warn("0 may disable load-line adjustment");
+            } else if value > 128 {
+                warn("above 128 may increase droop under load");
             }
             value as u16
         }
@@ -327,13 +333,22 @@ pub fn validate(setting: Setting, value: i64, stock: Option<u16>) -> Result<(u16
     Ok((field, cautions))
 }
 
+/// A whole decimal number with at most one sign. Nothing else.
+pub fn parse_value(text: &str) -> Result<i64, String> {
+    let d = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{text:?} is not a whole number"));
+    }
+    text.parse().map_err(|_| format!("{text:?} is too large"))
+}
+
 /// Re-check a field value, whoever produced it.
-pub fn check_field(setting: Setting, field: u16, stock: u16) -> Result<(), String> {
+pub fn check_field(setting: Setting, field: u16) -> Result<(), String> {
     let v = match setting.kind() {
         Kind::Vid => pmbus::vid_field_to_mv(field) as i64,
         _ => field as i64,
     };
-    validate(setting, v, Some(stock)).map(|_| ())
+    validate(setting, v, None).map(|_| ())
 }
 
 #[cfg(test)]
@@ -360,18 +375,42 @@ mod tests {
     }
 
     #[test]
-    fn limits() {
-        let gfx = Setting::new(Rail::Gfx, Kind::Vid);
-        for bad in [55, 400, 7, -85] {
-            assert!(validate(gfx, bad, None).is_err());
+    fn ranges_are_rgt_py_and_warnings_do_not_block() {
+        let ok = |r, k, v| validate(Setting::new(r, k), v, Some(683)).is_ok();
+        for (r, lo, hi) in [(Rail::Gfx, -80, 400), (Rail::Mem, -150, 145), (Rail::Soc, -100, 100)] {
+            assert!(ok(r, Kind::Vid, lo) && ok(r, Kind::Vid, hi));
+            assert!(!ok(r, Kind::Vid, lo - 5) && !ok(r, Kind::Vid, hi + 5) && !ok(r, Kind::Vid, 7));
         }
-        assert_eq!(validate(gfx, 50, None).unwrap().1.len(), 1);
-        let ig = Setting::new(Rail::Gfx, Kind::IGain);
-        assert!(validate(ig, 683, None).is_err(), "no stock, no gain change");
-        for bad in [0, 1, 614, 752, 2047] {
-            assert!(validate(ig, bad, Some(683)).is_err(), "{bad}");
+        for k in [(Kind::IGain, 1, 2047), (Kind::LlGain, 0, 255)] {
+            assert!(ok(Rail::Gfx, k.0, k.1) && ok(Rail::Gfx, k.0, k.2));
+            assert!(!ok(Rail::Gfx, k.0, k.1 - 1) && !ok(Rail::Gfx, k.0, k.2 + 1));
         }
-        assert!(validate(ig, 683, Some(683)).unwrap().1.is_empty());
-        assert_eq!(validate(ig, 615, Some(683)).unwrap().1.len(), 1);
+        assert_eq!(validate(Setting::new(Rail::Gfx, Kind::IGain), 1, Some(683)).unwrap().1.len(), 1);
+    }
+
+    /// The complete map, typed out from RGT.py's backup_current().
+    #[test]
+    fn full_map_matches_rgt_py() {
+        let r3 = [("GFX_VID", 0x22, 0, 0x23), ("SoC_VID", 0x24, 0, 0x23), ("USR_VID", 0x24, 1, 0x23),
+            ("VRAM_VID", 0x26, 0, 0x23), ("DDCI_VID", 0x26, 1, 0x23), ("GFX_CGO", 0x22, 2, 0x08),
+            ("SoC_CGO", 0x24, 2, 0x08), ("USR_CGO", 0x24, 2, 0x18), ("VRAM_CGO", 0x26, 2, 0x08), ("DDCI_CGO", 0x26, 2, 0x18)];
+        let r4 = [("GFX_VID", 0x22, 0, 0x23), ("SoC_VID", 0x24, 0, 0x23), ("VRAM_VID", 0x24, 1, 0x23),
+            ("DDCI_VID", 0x22, 1, 0x23), ("GFX_CGO", 0x22, 2, 0x08), ("SoC_CGO", 0x24, 2, 0x08),
+            ("VRAM_CGO", 0x24, 2, 0x18), ("DDCI_CGO", 0x22, 2, 0x18), ("GFX_LLGAIN", 0x22, 2, 0x06),
+            ("SoC_LLGAIN", 0x24, 2, 0x06), ("VRAM_LLGAIN", 0x24, 2, 0x16), ("DDCI_LLGAIN", 0x22, 2, 0x16)];
+        for (gpu, map) in [(GpuType::Rdna3, &r3[..]), (GpuType::Rdna4, &r4[..])] {
+            assert_eq!(gpu.settings().len(), map.len());
+            for &(k, a, p, r) in map {
+                assert_eq!(Setting::from_json_key(k).unwrap().location(gpu), Some(loc(a, p, r)), "{gpu} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_numbers_rejected() {
+        for bad in ["", "+", "++5", "+-5", "5.0", "0x10", "1e3", " 5", "5 ", "99999999999999999999"] {
+            assert!(parse_value(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!((parse_value("-50"), parse_value("+50")), (Ok(-50), Ok(50)));
     }
 }

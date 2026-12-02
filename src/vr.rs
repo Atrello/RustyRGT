@@ -7,7 +7,8 @@
 //!   access, then PAGE is returned to 0 and that is checked too.
 //! * 0xFFFF is never accepted as data. Values a write is built from must read
 //!   the same twice.
-//! * Writes go in small steps, each verified by two reads.
+//! * A setting is changed by exactly one write of exactly the value asked for,
+//!   then read back twice. No intermediate values are ever sent.
 //! * After any failed transfer during a write, or a failed page reset, the
 //!   controller state is unknown: no further data is sent and the object
 //!   refuses all later use. The only thing tried is PAGE = 0.
@@ -18,9 +19,9 @@
 //! move PAGE between the last check and the write. The check after the write
 //! detects that; it cannot prevent it.
 
-use crate::gpu::{GpuType, Kind, Loc, Setting, VR1, VR2, VR3};
+use crate::gpu::{GpuType, Loc, Setting, VR1, VR2, VR3};
 use crate::i2c::{Bus, BusError};
-use crate::pmbus::{self, PAGE};
+use crate::pmbus::PAGE;
 use crate::stop;
 use std::fmt;
 use std::fs::File;
@@ -103,26 +104,6 @@ pub struct Vr<B: Bus> {
     poisoned: bool,
     journal: Option<File>,
     settle: Duration,
-}
-
-fn step(kind: Kind) -> i32 {
-    match kind {
-        Kind::Vid => 5, // 25 mV
-        Kind::IGain => 16,
-        Kind::LlGain => 4,
-    }
-}
-
-/// Values to pass through from `old` to `new` (exclusive of old), in field units.
-fn ramp(s: Setting, old: u16, new: u16) -> Vec<u16> {
-    let signed = |v: u16| if s.kind() == Kind::Vid { pmbus::vid_field_to_mv(v) / pmbus::VID_STEP_MV } else { v as i32 };
-    let (mut cur, end, st) = (signed(old), signed(new), step(s.kind()));
-    let mut out = Vec::new();
-    while cur != end {
-        cur += (end - cur).clamp(-st, st);
-        out.push(cur as i16 as u16 & s.field_mask());
-    }
-    out
 }
 
 impl<B: Bus> Vr<B> {
@@ -278,34 +259,8 @@ impl<B: Bus> Vr<B> {
         if self.policy == Policy::DryRun {
             return Ok((old, new, Outcome::DryRun));
         }
-        let mut cur = old;
-        for f in ramp(s, old & mask, field & mask) {
-            let next = (old & !mask) | f;
-            let r = if !undo && stop::requested() { Err(VrError::Interrupted) } else { self.one_write(l, cur, next) };
-            if let Err(e) = r {
-                // Walk back the steps that did land, if the bus is healthy.
-                if cur != old && !self.poisoned {
-                    if let Err(e2) = self.walk_back(l, s, cur, old) {
-                        self.poisoned = true;
-                        return Err(VrError::Unknown(format!("{e}; undoing earlier steps failed: {e2}")));
-                    }
-                }
-                return Err(e);
-            }
-            cur = next;
-        }
+        self.one_write(l, old, new)?;
         Ok((old, new, Outcome::Written))
-    }
-
-    fn walk_back(&mut self, l: Loc, s: Setting, from: u16, to: u16) -> Result<(), VrError> {
-        let mask = s.field_mask();
-        let mut cur = from;
-        for f in ramp(s, from & mask, to & mask) {
-            let next = (to & !mask) | f;
-            self.one_write(l, cur, next)?;
-            cur = next;
-        }
-        Ok(())
     }
 
     /// One verified register write. `l` always comes from a Setting.

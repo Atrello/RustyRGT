@@ -85,7 +85,7 @@ pub struct Applied {
 pub struct Tuner<B: Bus> {
     pub vr: Vr<B>,
     pub gpu: GpuType,
-    /// This card's stock values. Live writes are refused without it.
+    /// This card's saved stock values, if any. Used for warnings and restore.
     pub stock: Option<Snapshot>,
     /// Controllers found on a page other than 0 at connect (now reset).
     pub pages_fixed: Vec<(u16, u8)>,
@@ -163,7 +163,7 @@ impl<B: Bus> Tuner<B> {
     }
 
     /// Apply changes as one transaction: revalidate the board and every value,
-    /// write in verified steps, undo in reverse order on failure. If the
+    /// write each once and verify, undo in reverse order on failure. If the
     /// connection was closed by an unknown state, nothing more is sent.
     pub fn apply(&mut self, changes: &[Change]) -> Result<Vec<Applied>, TunerError> {
         self.validate()?;
@@ -174,13 +174,11 @@ impl<B: Bus> Tuner<B> {
             if changes[..i].iter().any(|d| d.setting == c.setting) {
                 return Err(TunerError::Refused(format!("{} given twice", c.setting.label())));
             }
-            if self.policy() == Policy::Live {
-                let stock = self.stock.as_ref().and_then(|s| s.get(&c.setting)).ok_or_else(|| {
-                    TunerError::Refused("no stock values saved for this card".into())
-                })?;
-                let mask = c.setting.field_mask();
-                gpu::check_field(c.setting, c.field & mask, stock & mask).map_err(TunerError::Refused)?;
+            let mask = c.setting.field_mask();
+            if c.field & !mask != 0 {
+                return Err(TunerError::Refused(format!("{}: 0x{:04X} does not fit the field", c.setting.label(), c.field)));
             }
+            gpu::check_field(c.setting, c.field).map_err(TunerError::Refused)?;
         }
         let mut done: Vec<Applied> = Vec::new();
         for c in changes {
@@ -199,7 +197,7 @@ impl<B: Bus> Tuner<B> {
         let mut all_ok = true;
         for a in done.iter().rev().filter(|a| a.outcome == Outcome::Written) {
             // Once poisoned this fails without touching the bus.
-            all_ok &= self.vr.write_setting(self.gpu, a.setting, a.old_reg, true).is_ok();
+            all_ok &= self.vr.write_setting(self.gpu, a.setting, a.old_reg & a.setting.field_mask(), true).is_ok();
         }
         all_ok
     }
@@ -292,12 +290,11 @@ mod tests {
     }
 
     #[test]
-    fn needs_stock_and_enforces_limits_below_the_cli() {
+    fn values_that_do_not_fit_are_refused_not_masked() {
         let _g = serial();
-        let mut t = open(SimBus::rdna3(), Policy::Live).unwrap();
-        assert!(matches!(t.apply(&[ch(Rail::Gfx, Kind::Vid, 0x1FF)]), Err(TunerError::Refused(_))));
         let mut t = live();
-        for bad in [ch(Rail::Gfx, Kind::IGain, 1), ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(400))] {
+        for bad in [ch(Rail::Gfx, Kind::IGain, 0xF800 | 600), ch(Rail::Gfx, Kind::IGain, 0), ch(Rail::Gfx, Kind::Vid, 0x400),
+            ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(405))] {
             assert!(matches!(t.apply(&[bad]), Err(TunerError::Refused(_))));
         }
         assert!(matches!(t.apply(&[ch(Rail::Gfx, Kind::LlGain, 10)]), Err(TunerError::Unsupported(..))));
@@ -305,15 +302,39 @@ mod tests {
     }
 
     #[test]
-    fn writes_in_small_steps_and_only_allowed_registers() {
+    fn every_legal_value_is_written_exactly_once_and_exactly() {
         let _g = serial();
-        let mut t = live();
-        t.apply(&[ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(-80)), ch(Rail::Ddci, Kind::IGain, 620)]).unwrap();
-        let d = data(&t);
-        assert_eq!(d[..4].iter().map(|w| pmbus::vid_field_to_mv(w.2)).collect::<Vec<_>>(), [-25, -50, -75, -80]);
-        assert!(d.iter().all(|w| ALLOWED.contains(&w.1)));
-        assert_eq!(t.vr.bus().regs[&(0x26, 2, 0x18)], 0x6000 | 620, "upper bits kept");
-        assert!(pages_zero(&t));
+        for s in GpuType::Rdna3.settings() {
+            let l = s.location(GpuType::Rdna3).unwrap();
+            for field in 0..=s.field_mask() {
+                if gpu::check_field(s, field).is_err() {
+                    continue;
+                }
+                let mut b = SimBus::rdna3();
+                // Other bits set on purpose: they must survive.
+                let before = (b.regs[&(l.addr, l.page, l.reg)] & s.field_mask()) | (0x5555 & !s.field_mask());
+                b.regs.insert((l.addr, l.page, l.reg), before);
+                let want = (before & !s.field_mask()) | field;
+                let regs = b.regs.clone();
+                let mut t = open(b, Policy::Live).unwrap();
+                t.apply(&[Change { setting: s, field }]).unwrap();
+                let expect = if want == before { vec![] } else { vec![(l.addr, l.reg, want)] };
+                assert_eq!(data(&t), expect, "{} {field}", s.label());
+                let mut after = regs;
+                after.insert((l.addr, l.page, l.reg), want);
+                assert_eq!(t.vr.bus().regs, after, "nothing else changed");
+                assert!(pages_zero(&t) && ALLOWED.contains(&l.reg));
+            }
+        }
+    }
+
+    #[test]
+    fn dry_run_reports_and_sends_nothing() {
+        let _g = serial();
+        let mut t = open(SimBus::rdna3(), Policy::DryRun).unwrap();
+        let r = t.apply(&[ch(Rail::Gfx, Kind::IGain, 1)]).unwrap();
+        assert_eq!((r[0].outcome, r[0].new_reg), (Outcome::DryRun, 0x2001));
+        assert!(data(&t).is_empty());
     }
 
     #[test]
@@ -424,12 +445,14 @@ mod tests {
     #[test]
     fn ctrl_c_mid_apply_undoes_everything() {
         let _g = serial();
-        for n in 1..8 {
+        for n in 1..3 {
             let mut t = live();
             t.vr.bus_mut().stop_after = Some(n);
             let r = t.apply(&[ch(Rail::Gfx, Kind::IGain, 620), ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(-80))]);
             stop::set_for_test(false);
             assert!(pages_zero(&t), "n={n}");
+            // After write 1 the second is refused and undone; after write 2 all is done.
+            assert_eq!(r.is_err(), n == 1);
             if r.is_err() {
                 assert_eq!(t.vr.bus().regs[&(0x22, 2, 0x08)], 0x22AB, "n={n}");
                 assert_eq!(t.vr.bus().regs[&(0x22, 0, 0x23)], 0, "n={n}");

@@ -40,8 +40,7 @@ Options:
   --bus N    use /dev/i2c-N instead of finding 'AMDGPU SMU 0'
   --sim      use a simulated RDNA3 card (for trying the tool safely)
   --write    actually write (otherwise: dry run)
-  --yes      skip the normal confirmation (not cautions)
-  --accept-cautions   also accept cautions
+  --yes      skip the normal confirmation 
 ";
 
 struct Opts {
@@ -49,7 +48,6 @@ struct Opts {
     sim: bool,
     write: bool,
     yes: bool,
-    cautions: bool,
     rails: Option<String>,
     interval_ms: u64,
     count: Option<u64>,
@@ -57,7 +55,7 @@ struct Opts {
 }
 
 fn parse_args() -> Opts {
-    let mut o = Opts { bus: None, sim: false, write: false, yes: false, cautions: false, rails: None, interval_ms: 1000, count: None, args: vec![] };
+    let mut o = Opts { bus: None, sim: false, write: false, yes: false, rails: None, interval_ms: 1000, count: None, args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,7 +63,6 @@ fn parse_args() -> Opts {
             "--sim" => o.sim = true,
             "--write" => o.write = true,
             "--yes" | "-y" => o.yes = true,
-            "--accept-cautions" => o.cautions = true,
             "--rails" => o.rails = it.next(),
             "--interval" => o.interval_ms = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--interval needs ms")),
             "--count" => o.count = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--count needs a number"))),
@@ -168,6 +165,10 @@ fn print_snapshot(gpu: GpuType, snap: &Snapshot) {
 
 fn run<B: Bus>(o: &Opts, bus: B, card: Option<String>) {
     let cmd = o.args.first().map(String::as_str).unwrap_or("status");
+    let max = match cmd { "set" => 4, "backup" | "apply" | "restore" | "stock" => 2, _ => 1 };
+    if o.args.len() > max {
+        die(&format!("unexpected argument {:?}", o.args[max]));
+    }
     let policy = match cmd {
         "set" | "apply" | "restore" => {
             if o.write {
@@ -218,7 +219,7 @@ fn run<B: Bus>(o: &Opts, bus: B, card: Option<String>) {
                 "ll" | "llgain" => Kind::LlGain,
                 _ => die("kind must be vid, igain or ll"),
             };
-            let value: i64 = value.trim_start_matches('+').parse().unwrap_or_else(|_| die("value must be an integer"));
+            let value: i64 = gpu::parse_value(&value).unwrap_or_else(|e| die(&e));
             let setting = Setting::new(rail, kind);
             let (field, cautions) = gpu::validate(setting, value, t.stock.as_ref().and_then(|s| s.get(&setting)).map(|v| v & setting.field_mask())).unwrap_or_else(|e| die(&e));
             change(&mut t, o, vec![Change { setting, field }], cautions.into_iter().map(|c| c.0).collect(), vec![]);
@@ -330,7 +331,7 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
         return;
     }
     for c in &cautions {
-        println!("CAUTION: {c}");
+        println!("warning: {c}");
     }
 
     if t.policy() == Policy::DryRun {
@@ -342,10 +343,6 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
 
     // Live: back up first; refuse to continue if the backup can't be saved.
     write_backup(&auto_backup_path(), &live);
-    if !cautions.is_empty() && !o.cautions && !confirm("\nAccept the cautions above?") {
-        println!("Cancelled. Nothing was written.");
-        return;
-    }
     if !o.yes && !confirm("\nThis writes to your GPU's voltage controllers.") {
         println!("Cancelled. Nothing was written.");
         return;
@@ -357,7 +354,7 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
             for a in applied {
                 println!("{}: 0x{:04X} -> 0x{:04X} {:?}", a.setting.label(), a.old_reg, a.new_reg, a.outcome);
             }
-            println!("Done. Each step was read back twice.");
+            println!("Done. Each value was read back twice.");
         }
         Err(e) => {
             eprintln!("rgt: {e}");

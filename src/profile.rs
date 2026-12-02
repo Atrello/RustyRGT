@@ -44,12 +44,24 @@ pub fn load_snapshot(path: &Path, gpu: GpuType) -> Result<Snapshot, String> {
 fn parse_hex(key: &str, val: &str) -> Result<u16, String> {
     let hex = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X"))
         .ok_or_else(|| format!("{key}: value {val:?} must be hex like 0x1a"))?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{key}: {val:?} is not plain hex"));
+    }
     u16::from_str_radix(hex, 16).map_err(|e| format!("{key}: {val:?}: {e}"))
 }
 
 pub fn load_raw(path: &Path) -> Result<RawProfile, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: not a valid RGT profile: {e}", path.display()))
+    parse_raw(&text).map_err(|e| format!("{}: not a valid RGT profile: {e}", path.display()))
+}
+
+fn parse_raw(text: &str) -> Result<RawProfile, String> {
+    let raw: RawProfile = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // JSON lets a key repeat and the last one would silently win.
+    match raw.keys().find(|k| text.matches(&format!("\"{k}\"")).count() > 1) {
+        Some(k) => Err(format!("{k} appears twice")),
+        None => Ok(raw),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +90,10 @@ pub fn plan(raw: &RawProfile, gpu: GpuType, live: &Snapshot, stock: Option<&Snap
         };
         let (field, cautions) = gpu::validate(setting, user_value, stock.and_then(|s| s.get(&setting)).map(|v| v & mask))?;
         p.cautions.extend(cautions);
+        // A VID above 9 bits means different voltages to RGT.py and to us.
+        if setting.kind() == Kind::Vid && live.get(&setting).is_none_or(|c| c & !mask != reg & !mask) && reg & !mask != 0 {
+            return Err(format!("{key}: 0x{reg:04X} is not a valid voltage offset"));
+        }
         if let Some(&cur) = live.get(&setting) {
             if (cur & !mask) != (reg & !mask) {
                 p.notes.push(format!(
@@ -142,9 +158,9 @@ mod tests {
     fn notes_foreign_upper_bits() {
         // Same field range, different upper bits
         let mut raw = RawProfile::new();
-        raw.insert("GFX_CGO".into(), "0x62a0".into());
+        raw.insert("GFX_CGO".into(), "0x612f".into());
         let p = plan(&raw, GpuType::Rdna3, &live(), Some(&stock())).unwrap();
-        assert_eq!(p.changes[0].field, 0x2a0);
+        assert_eq!(p.changes[0].field, 0x12f);
         assert_eq!(p.notes.len(), 1);
     }
 
@@ -153,5 +169,16 @@ mod tests {
         let j = snapshot_to_json(&live());
         let raw: RawProfile = serde_json::from_str(&j).unwrap();
         assert_eq!(raw["GFX_CGO"], "0x22ab");
+    }
+
+    #[test]
+    fn malformed_profiles_rejected() {
+        for bad in ["", "[]", "{\"GFX_VID\": 5}", "{\"GFX_VID\":\"0x0\",\"GFX_VID\":\"0x5\"}"] {
+            assert!(parse_raw(bad).is_err(), "{bad}");
+        }
+        for bad in ["0x", "0x+5", "0x-5", "0xZZ", "0x12345", "5", "0x210"] {
+            let raw: RawProfile = [("GFX_VID".to_string(), bad.to_string())].into();
+            assert!(plan(&raw, GpuType::Rdna3, &live(), None).is_err(), "{bad}");
+        }
     }
 }

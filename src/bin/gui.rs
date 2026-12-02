@@ -134,12 +134,12 @@ impl App {
 
 /// What a typed value would do, using the same limits as the CLI.
 fn preview(s: Setting, reg: u16, text: &str, stock: Option<u16>) -> Result<String, String> {
-    let v: i64 = text.trim().trim_start_matches('+').parse().map_err(|_| "not a whole number".to_string())?;
+    let v: i64 = gpu::parse_value(text.trim())?;
     let (field, cautions) = gpu::validate(s, v, stock)?;
     let new = (reg & !s.field_mask()) | field;
     let mut out = format!("{} (0x{reg:04X} -> 0x{new:04X})", s.describe(field));
     for c in cautions {
-        out += &format!("  CAUTION: {}", c.0);
+        out += &format!("  warning: {}", c.0);
     }
     Ok(out)
 }
@@ -182,7 +182,7 @@ impl eframe::App for App {
                         self.send(Cmd::Refresh);
                     }
                 });
-                ui.label("Typing a value only previews it. This version cannot write. Gain limits are shown around the current value, not saved stock.");
+                ui.label("Typing a value only previews it. This version cannot write.");
                 egui::Grid::new("settings").striped(true).show(ui, |ui| {
                     for (&s, &reg) in &self.settings {
                         ui.label(s.label());
@@ -240,7 +240,7 @@ mod tests {
     fn preview_uses_limits_and_keeps_other_bits() {
         let s = Setting::new(Rail::Gfx, Kind::IGain);
         assert!(preview(s, 0x22AB, "680", Some(683)).unwrap().contains("0x22A8"));
-        assert!(preview(s, 0x22AB, "4000", Some(683)).is_err());
+        assert!(preview(s, 0x22AB, "4000", None).is_err());
         assert!(preview(s, 0x22AB, "x", Some(683)).is_err());
     }
 
