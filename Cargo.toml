@@ -27,6 +27,7 @@ gui = ["dep:eframe"]
 
 [dependencies]
 serde_json = "1"
+sha2 = "0.10"
 eframe = { version = "0.31", optional = true }
 
 [profile.release]

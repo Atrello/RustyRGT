@@ -6,6 +6,7 @@
 //! * [`tuner`]: board detection, snapshots, telemetry, transactional apply.
 //! * [`gpu`], [`pmbus`], [`profile`]: register maps, encodings, JSON files.
 
+pub mod firmware;
 pub mod gpu;
 pub mod i2c;
 pub mod pmbus;
