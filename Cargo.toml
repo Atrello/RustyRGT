@@ -1,8 +1,8 @@
 [package]
-name = "rgt-rs"
+name = "rustyrgt"
 version = "0.1.0-alpha.1"
 edition = "2021"
-description = "RDNA GPU Tuner (RGT), Rust port with a safety-first I2C layer"
+description = "RustyRGT: RDNA GPU Tuner, a Rust port of RGT with a safety-first I2C layer"
 
 [lib]
 name = "rgt"

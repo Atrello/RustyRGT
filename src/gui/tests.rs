@@ -91,7 +91,11 @@ fn every_page_draws_in_every_look() {
         for r in g.rails() {
             t.a.mon.on.insert(*r, true);
         }
-        t.until(|a| a.mon.total.now.is_some());
+        t.until(|a| a.mon.total.now.is_some() && a.mon.drv.len() > 1);
+        t.a.mon.groups = [monitor::Group::Power, monitor::Group::Temps, monitor::Group::Voltage, monitor::Group::Current,
+            monitor::Group::Clocks, monitor::Group::Scaling].into_iter().collect();
+        t.a.mon.overlay = true;
+        t.a.mon.calc_want = "350".into();
         t.draft(CORE_VID, "-50");
         t.draft(MEM_VID, "7");
         for (theme, zoom, size) in [("dark", 100, (1180.0, 800.0)), ("light", 200, (760.0, 520.0)), ("system", 80, (2560.0, 1440.0))] {
@@ -364,7 +368,7 @@ fn monitor_corrects_every_rail_and_sums_board_power() {
     assert!(tot.w > tot.w_raw);
     // Logging to a folder that cannot exist reports and stays off.
     t.a.mon.log_dir = "/proc/nope/logs".into();
-    assert!(t.a.mon.start_log().is_err());
+    assert!(t.a.start_log().is_err());
     assert!(!t.a.mon.logging);
 }
 
@@ -382,4 +386,71 @@ fn simulator_never_saves_stock() {
     let t = T::sim("stock", GpuType::Rdna3);
     assert!(t.a.cfg.stock_igain(Rail::Gfx).is_none());
     assert_eq!(t.a.stock(Rail::Gfx), Some(683));
+}
+
+#[test]
+fn board_power_is_corrected_like_gpm_and_logged() {
+    let mut t = T::sim("gpm", GpuType::Rdna3);
+    // Stock Core IGain on the simulator is 683; lower it to 400.
+    t.a.send(Cmd::Apply(vec![Change { setting: CORE_IG, field: 400 }], Why::Change), true);
+    t.idle();
+    assert_eq!(t.a.core_igain(), Some((400, 683)));
+    t.a.mon.clear();
+    t.until(|a| a.mon.drv_now.is_some_and(|d| d.cor_w.is_some()));
+    let d = t.a.mon.drv_now.unwrap();
+    let (w, base, used) = rgt::sensors::gpm_correct(d.r.power_w.unwrap(), 400, 683, 402.0);
+    assert_eq!((d.cor_w, d.base, d.used), (Some(w), Some(base), Some(used)));
+    assert!(w > d.r.power_w.unwrap());
+    assert!(!d.core_a_vrm, "no Core rail polled: GPM's estimate");
+    let est = w / (d.r.core_mv.unwrap().max(480.0) / 1000.0);
+    assert!((d.core_a.unwrap() - est).abs() < 1e-9);
+    assert!(t.a.mon.peaks.power.unwrap() >= w);
+
+    // With the Core rail polled, core current is the VRM's own reading.
+    t.a.mon.on.insert(Rail::Gfx, true);
+    t.until(|a| a.mon.drv_now.is_some_and(|d| d.core_a_vrm));
+
+    // CSV log: GPM's columns plus three per rail, an info file from the card.
+    t.a.mon.log_dir = t.dir.join("logs").display().to_string();
+    t.a.start_log().unwrap();
+    let path = t.a.mon.log_path.clone().unwrap();
+    assert!(path.file_name().unwrap().to_str().unwrap().starts_with("rustyrgt-400-"));
+    let n = t.a.mon.drv.len();
+    t.until(|a| a.mon.drv.len() >= n + 3);
+    t.a.mon.stop_log();
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines = text.lines();
+    let head = lines.next().unwrap();
+    let cols = head.split(',').count();
+    assert_eq!(cols, 14 + 3 * GpuType::Rdna3.rails().len());
+    assert!(head.starts_with("Time (s),Scaling Factor,Dynamic Scaling Factor,Reported Power (W),Corrected Power (W)"));
+    let rows: Vec<&str> = lines.collect();
+    assert!(rows.len() >= 2);
+    for r in &rows {
+        let cells: Vec<&str> = r.split(',').collect();
+        assert_eq!(cells.len(), cols, "{r}");
+        assert!(!cells[4].is_empty() && !cells[14].is_empty(), "corrected power and Core VRM volts: {r}");
+    }
+    let info = fs::read_to_string(path.with_file_name(format!("{}-info.txt", path.file_stem().unwrap().to_str().unwrap()))).unwrap();
+    assert!(info.contains("Core IGain: 400") && info.contains("Core stock IGain: 683") && info.contains("Max Reportable Power: 402 W"), "{info}");
+
+    // Correction off: shown as reported, and the reason is given.
+    t.a.cfg.set("correct_power_current", serde_json::json!(false)).unwrap();
+    let k = t.a.mon.drv.len();
+    t.until(|a| a.mon.drv.len() > k + 1);
+    assert!(t.a.mon.drv_now.unwrap().cor_w.is_none());
+    assert_eq!(t.a.uncorrected_why(), Some("Correction is off in Settings"));
+    assert_eq!(t.journal(), 1, "monitoring never writes");
+}
+
+#[test]
+fn igain_above_stock_is_never_scaled_down() {
+    let mut t = T::sim("gpm-up", GpuType::Rdna3);
+    t.a.send(Cmd::Apply(vec![Change { setting: CORE_IG, field: 900 }], Why::Change), true);
+    t.idle();
+    t.a.mon.clear();
+    t.until(|a| a.mon.drv_now.is_some_and(|d| d.cor_w.is_some()));
+    let d = t.a.mon.drv_now.unwrap();
+    assert_eq!(d.cor_w, d.r.power_w);
+    assert_eq!(d.used, Some(1.0));
 }

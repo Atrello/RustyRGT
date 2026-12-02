@@ -15,6 +15,8 @@ pub(crate) struct Checks {
     pub adapter: Result<(String, String, Option<String>), String>,
     pub access: Option<Result<(), String>>,
     pub power: Option<Result<PowerCap, String>>,
+    /// Which of the driver's GPU sensors exist.
+    pub sensors: Option<Result<String, String>>,
 }
 
 #[derive(Default)]
@@ -35,8 +37,10 @@ fn run_checks(connected_real: bool) -> Checks {
         ),
         _ => None,
     };
-    let power = adapter.as_ref().ok().and_then(|a| a.2.clone()).map(|s| power::read_cap(&s));
-    Checks { i2c_dev, adapter, access, power }
+    let slot = adapter.as_ref().ok().and_then(|a| a.2.clone());
+    let power = slot.as_ref().map(|s| power::read_cap(s));
+    let sensors = slot.as_ref().map(|s| rgt::sensors::find(s).map(|h| h.describe()));
+    Checks { i2c_dev, adapter, access, power, sensors }
 }
 
 fn row(ui: &mut egui::Ui, p: Pal, ok: Option<bool>, name: &str, value: &str) {
@@ -165,6 +169,11 @@ impl App {
                         row(ui, p, None, "Power limit", &format!("{:.0} W{d}", pc.watts));
                     }
                     Some(Err(e)) => row(ui, p, None, "Power limit", &format!("unknown: {e}")),
+                    None => {}
+                }
+                match &c.sensors {
+                    Some(Ok(s)) => row(ui, p, None, "GPU sensors", s),
+                    Some(Err(e)) => row(ui, p, None, "GPU sensors", &format!("none: {e}")),
                     None => {}
                 }
             });

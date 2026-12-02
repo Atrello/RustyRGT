@@ -48,14 +48,9 @@ impl Settings {
         self.v.get("ui_zoom").and_then(Value::as_u64).filter(|z| (50..=300).contains(z)).unwrap_or(100) as u32
     }
 
-    /// A power limit typed by the user for RGT.py-style correction, in watts.
-    pub fn power_override(&self) -> Option<u32> {
-        self.v.get("power_limit_override_w")?.as_u64().filter(|w| *w > 0).and_then(|w| u32::try_from(w).ok())
-    }
-
-    /// "ratio" (default) or "rgt" (RGT.py's power-ramped formula).
-    pub fn rgt_correction(&self) -> bool {
-        self.text("correction_mode").as_deref() == Some("rgt")
+    /// IGain correction of power and current; on unless switched off.
+    pub fn correction_on(&self) -> bool {
+        self.v.get("correct_power_current").and_then(Value::as_bool).unwrap_or(true)
     }
 
     pub fn stock_igain(&self, r: Rail) -> Option<u16> {

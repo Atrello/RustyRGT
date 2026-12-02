@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Renamed to RustyRGT (window, package). Commands and data folders are unchanged.
+- New GUI: Card, Tune, Profiles, Monitor and Settings pages; true black dark mode; review dialog before every write.
+- Monitor brings Goose Power Monitor's GPU telemetry: driver sensors, GPM board power correction filled in from
+  the card and driver, peaks, graph groups, CSV logging, power limit calculator, overlay.
+- RGT.py's power-ramped rail correction and the manual power limit override are gone; rails use stock / set IGain.
+
 ## 0.1.0-alpha.1 (2026-12-02)
 
 First early version of the Rust port of RGT 1.2.8-alpha.

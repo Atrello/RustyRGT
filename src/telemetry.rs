@@ -1,29 +1,10 @@
-//! Current correction and log files, as in RGT.py.
+//! Current correction and log files: RGT.py's rail log and a GPM-style CSV.
 
 use crate::gpu::Rail;
 use chrono::Local;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-pub const DEFAULT_TDC: f64 = 327.0;
-
-/// RGT.py's apply_igain_correction: (power W, current mA).
-pub fn correct(power: f64, ma: f64, igain: u16, stock: u16, max_power: f64) -> (f64, f64) {
-    const MIN: f64 = 5.0;
-    let base = if igain != 0 { stock as f64 / igain as f64 } else { 1.0 };
-    let scaled = if power <= MIN {
-        1.0
-    } else if power >= max_power {
-        base
-    } else if max_power - MIN <= 0.0 {
-        1.0
-    } else {
-        1.0 + (base - 1.0) * ((power - MIN) / (max_power - MIN))
-    };
-    let f = scaled.max(1.0);
-    (power * f, ma * f)
-}
 
 /// Plain IGain correction: the controller's current reading scales with
 /// IGain, so the true value is the reading times stock / current IGain, at
@@ -63,18 +44,55 @@ impl Log {
     }
 }
 
+/// A CSV log in GPM's layout: one header row, then one row per reading,
+/// written through at once so nothing is lost if the program stops. A
+/// sibling "-info.txt" holds the settings the log was taken with.
+pub struct Csv {
+    f: File,
+    pub path: PathBuf,
+    pub info: PathBuf,
+    cols: usize,
+}
+
+impl Csv {
+    /// `stem` is used as given in the file names, so it must be a plain name.
+    pub fn start(dir: &Path, stem: &str, columns: &[String], info: &[String]) -> Result<Csv, String> {
+        if stem.is_empty() || stem.contains('/') || stem.starts_with('.') {
+            return Err(format!("{stem:?} is not a file name"));
+        }
+        let path = dir.join(format!("{stem}.csv"));
+        let info_path = dir.join(format!("{stem}-info.txt"));
+        fn e(p: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+            move |e| format!("{}: {e}", p.display())
+        }
+        std::fs::create_dir_all(dir).map_err(e(dir))?;
+        let mut i = File::options().write(true).create_new(true).open(&info_path).map_err(e(&info_path))?;
+        let mut f = File::options().write(true).create_new(true).open(&path).map_err(e(&path))?;
+        writeln!(i, "RustyRGT log\nStarted at: {}", Local::now().format("%Y-%m-%d %H:%M:%S")).map_err(e(&info_path))?;
+        for l in info {
+            writeln!(i, "{l}").map_err(e(&info_path))?;
+        }
+        writeln!(f, "{}", columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",")).map_err(e(&path))?;
+        Ok(Csv { f, path, info: info_path, cols: columns.len() })
+    }
+
+    /// One row; empty cells for values that are missing.
+    pub fn row(&mut self, cells: &[Option<String>]) -> Result<(), String> {
+        if cells.len() != self.cols {
+            return Err(format!("{} cells for {} columns", cells.len(), self.cols));
+        }
+        let line = cells.iter().map(|c| c.as_deref().map(quote).unwrap_or_default()).collect::<Vec<_>>().join(",");
+        writeln!(self.f, "{line}").map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
+fn quote(s: &str) -> String {
+    if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn correction_matches_rgt_py() {
-        // Values worked out from apply_igain_correction by hand.
-        assert_eq!(correct(4.0, 1000.0, 600, 683, 327.0), (4.0, 1000.0));
-        assert_eq!(correct(400.0, 1000.0, 341, 682, 327.0), (800.0, 2000.0));
-        assert_eq!(correct(166.0, 100.0, 341, 682, 327.0), (249.0, 150.0)); // halfway
-        assert_eq!(correct(400.0, 1000.0, 700, 683, 327.0), (400.0, 1000.0)); // never below raw
-    }
 
     #[test]
     fn ratio_correction() {
@@ -95,6 +113,21 @@ mod tests {
         let t = std::fs::read_to_string(p).unwrap();
         assert!(t.contains("1.500\tmem\t1355.0\t13.750\t18.631\n"), "{t}");
         assert!(t.contains("Log Stopped"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn csv_format() {
+        let d = std::env::temp_dir().join(format!("rgt-csv-{}", std::process::id()));
+        let cols: Vec<String> = ["Time (s)", "Power, W", "Edge Temp (°C)"].iter().map(|s| s.to_string()).collect();
+        let mut c = Csv::start(&d, "400-20261202_190000", &cols, &["Stock iGain: 683".into()]).unwrap();
+        c.row(&[Some("0.000".into()), None, Some("61.0".into())]).unwrap();
+        assert!(c.row(&[None]).is_err());
+        let t = std::fs::read_to_string(&c.path).unwrap();
+        assert_eq!(t, "Time (s),\"Power, W\",Edge Temp (°C)\n0.000,,61.0\n");
+        assert!(std::fs::read_to_string(&c.info).unwrap().contains("Stock iGain: 683\n"));
+        assert!(Csv::start(&d, "400-20261202_190000", &cols, &[]).is_err(), "never overwrites");
+        assert!(Csv::start(&d, "../x", &cols, &[]).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 }

@@ -12,6 +12,7 @@ pub mod i2c;
 pub mod pmbus;
 pub mod power;
 pub mod profile;
+pub mod sensors;
 pub mod session;
 pub mod settings;
 pub mod stop;

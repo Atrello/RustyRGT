@@ -14,7 +14,6 @@ use std::thread;
 #[derive(Default)]
 pub(crate) struct SetPage {
     stock: BTreeMap<Rail, String>,
-    power: String,
     fw: FwPanel,
 }
 
@@ -208,55 +207,21 @@ impl App {
         style::box_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             style::label(ui, "Current correction");
-            let mut on = self.cfg.flag("correct_power_current");
-            if ui.checkbox(&mut on, "Correct Core current and power for IGain").changed() {
+            let mut on = self.cfg.correction_on();
+            if ui.checkbox(&mut on, "Correct power and current for IGain").changed() {
                 self.save_cfg("correct_power_current", json!(on));
             }
-            let rgt = self.cfg.rgt_correction();
-            field(ui, "Method", |ui| {
-                if let Some(m) = style::segmented(ui, rgt, &[(false, "Ratio"), (true, "RGT.py")]) {
-                    self.save_cfg("correction_mode", json!(if m { "rgt" } else { "ratio" }));
-                }
-            });
-            style::muted(ui, if rgt {
-                "RGT.py's formula: ramps from no correction at 5 W to stock / IGain at the power limit."
-            } else {
-                "Reading x stock IGain / current IGain, at every load."
-            });
-            if rgt {
-                let driver = match &self.power.read {
-                    Some(Ok(c)) => format!("{:.0} W from the driver", c.watts),
-                    Some(Err(_)) => "unknown (driver)".into(),
-                    None if self.sim.is_some() => "unknown (simulator)".into(),
-                    None => "connect to read it".into(),
-                };
-                field(ui, "Power limit", |ui| {
-                    ui.label(&driver);
+            style::muted(ui, "Board power uses GPM's formula: stock / set Core IGain, ramped in from 5 W up to the \
+                driver's highest power limit. Each rail's VRM current is scaled by its own stock / set IGain. \
+                Set IGain and the power limits are read from the card; nothing needs typing.");
+            let max = self.mon.drv_now.and_then(|d| d.r.cap_max_w);
+            field(ui, "Max power", |ui| {
+                ui.label(match max {
+                    Some(w) => format!("{w:.0} W, from the driver"),
+                    None if self.connected() => "not offered by the driver, so board power is not corrected".into(),
+                    None => "read when connected".into(),
                 });
-                field(ui, "Override (W)", |ui| {
-                    if self.set_page.power.is_empty() {
-                        if let Some(w) = self.cfg.power_override() {
-                            self.set_page.power = w.to_string();
-                        }
-                    }
-                    ui.add(egui::TextEdit::singleline(&mut self.set_page.power).desired_width(70.0).font(egui::TextStyle::Monospace).char_limit(6));
-                    let t = self.set_page.power.trim().to_string();
-                    let parsed: Option<u32> = (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten().filter(|w| *w > 0);
-                    if ui.add_enabled(parsed.is_some() && parsed != self.cfg.power_override(), egui::Button::new("Save").small()).clicked() {
-                        self.save_cfg("power_limit_override_w", json!(parsed));
-                    }
-                    if self.cfg.power_override().is_some() && ui.button("Use driver").clicked() {
-                        self.save_cfg("power_limit_override_w", serde_json::Value::Null);
-                        self.set_page.power.clear();
-                    }
-                    if !t.is_empty() && parsed.is_none() {
-                        ui.label(RichText::new("Whole watts above 0").size(12.0).color(p.err));
-                    }
-                });
-                if self.power_limit().is_none() {
-                    ui.label(RichText::new("No power limit known, so no correction is applied.").size(12.0).color(p.warn));
-                }
-            }
+            });
             ui.add_space(6.0);
             style::label(ui, "Stock IGain");
             let rails: Vec<Rail> = self.gpu.map(|g| g.rails().to_vec()).unwrap_or_else(|| GpuType::Rdna3.rails().to_vec());

@@ -1,4 +1,4 @@
-# rgt-rs
+# RustyRGT
 
 A Rust port of RGT (RDNA GPU Tuner) with a safety-first I2C layer. It adjusts
 voltage offset, IGain and (RDNA4) load-line gain on RDNA3/4 cards through the
@@ -24,6 +24,22 @@ cargo build --release --features gui
 
 Data: `~/.local/share/rgt` (backups, write-journal.log, logs). Settings: `~/.config/rgt/settings.json`.
 
+## Monitor
+
+GPU telemetry only, read-only, at the Monitor rate set in Settings.
+
+- GPU: the amdgpu driver's sensors for this card (found by the PCI slot of its SMU I2C adapter, so an integrated
+  GPU is never read): board power, edge, hotspot and memory temperature, core voltage, shader and memory clock.
+- Board power is corrected with Goose Power Monitor's formula: stock / set Core IGain, ramped in from 5 W up to the
+  driver's highest power limit (power1_cap_max), never below the reported value. Set IGain is read from the card,
+  stock IGain is the first value read, the power limits come from the driver. Nothing has to be typed.
+- Peaks for board power, core current, hotspot and shader clock; graphs per group.
+- VRM rails: each rail's voltage, current and power read over I2C, current corrected by that rail's own
+  stock / set IGain.
+- CSV log in GPM's columns plus three per rail, with an info file listing what the card was set to.
+- Power limit calculator: what the driver's limit really allows after correction, and the reverse.
+- Overlay: a small always-on-top window. Wayland compositors may ignore "always on top".
+
 ## Differences from RGT.py
 
 - One thread owns the bus, so polling and writes cannot interleave. Every access checks the page.
@@ -31,8 +47,8 @@ Data: `~/.local/share/rgt` (backups, write-journal.log, logs). Settings: `~/.con
 - Detect loads no packages. Profiles and backups are never overwritten. No automatic reboot, only a reminder.
 - Telemetry stops after three failures in a row. Logs contain only rails that were read.
 - "Full" logging is as fast as the bus allows, up to 20 Hz, and cannot reach 20 Hz with many rails.
-- Stock IGain is the first value read, as in RGT.py, and can be edited. It is only used for current correction
-  and warnings.
+- Stock IGain is the first value read, as in RGT.py, and can be edited in Settings. It is only used for power and
+  current correction and warnings.
 - Boards are accepted by ID byte, as in RGT.py. Only the 7900 XTX has ever been read; RDNA4 is untested.
 
 ## Write safety

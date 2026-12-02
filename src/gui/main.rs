@@ -1,4 +1,4 @@
-//! rgt-gui: the RGT window. All bus access happens in rgt::worker; this file
+//! rgt-gui: the RustyRGT window. All bus access happens in rgt::worker; this file
 //! owns the connection, the shared state and the frame around the pages.
 
 mod card;
@@ -14,7 +14,7 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText};
 use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
 use rgt::i2c::{self, LinuxBus, SimBus};
 use rgt::pmbus;
-use rgt::power::{self, PowerCap};
+use rgt::sensors::{self, Reading};
 use rgt::session::{self, Why};
 use rgt::settings::Settings;
 use rgt::stop;
@@ -22,7 +22,9 @@ use rgt::tuner::{Change, Snapshot, Telemetry};
 use rgt::worker::{self, AnyBus, Cmd, Msg};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,11 +92,19 @@ struct Conn {
     thread: Option<thread::JoinHandle<()>>,
 }
 
-/// The power limit used for current correction.
-#[derive(Default)]
-struct Power {
-    read: Option<Result<PowerCap, String>>,
-    at: Option<Instant>,
+/// The driver's sensors, read on their own thread so a slow sysfs read
+/// never holds up the window.
+struct Feed {
+    rx: Receiver<(Instant, Reading)>,
+    stop: Arc<AtomicBool>,
+    /// Time between readings, in ms; follows the monitor rate setting.
+    period_ms: Arc<AtomicU64>,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 struct App {
@@ -115,7 +125,7 @@ struct App {
     queue: VecDeque<bool>,
     reboot_hint: bool,
     log: Activity,
-    power: Power,
+    feed: Option<Feed>,
     mon: monitor::Mon,
     prof: profiles::Prof,
     card_page: card::CardPage,
@@ -165,7 +175,7 @@ impl App {
         App {
             cfg, data, page: Page::Card, conn: None, sim: None, card: String::new(), pci_slot: None, gpu: None,
             live: Snapshot::new(), drafts: BTreeMap::new(), pending: None, queue: VecDeque::new(), reboot_hint: false,
-            log: Activity::default(), power: Power::default(), mon, prof: profiles::Prof::default(),
+            log: Activity::default(), feed: None, mon, prof: profiles::Prof::default(),
             card_page: card::CardPage::default(), set_page: settings_page::SetPage::default(), applied_look: None,
             title: String::new(), startup_sim: None, sim_stock: BTreeMap::new(),
             #[cfg(test)]
@@ -204,7 +214,7 @@ impl App {
         self.live.clear();
         self.drafts.clear();
         self.sim_stock.clear();
-        self.power = Power::default();
+        self.feed = None;
         self.mon.reset_connection();
         self.prof.forget();
     }
@@ -253,6 +263,7 @@ impl App {
             }
         };
         self.sim = sim;
+        self.feed = self.start_feed(ctx.clone());
         let ((tx, crx), (mtx, rx)) = (channel(), channel());
         let dir = self.work_dir();
         let ctx = ctx.clone();
@@ -260,6 +271,48 @@ impl App {
         self.conn = Some(Conn { tx, rx, thread: Some(t) });
         self.queue.push_back(true); // the worker's first read
         self.mon.began = Instant::now();
+    }
+
+    /// Starts reading the driver's sensors: the card's own hwmon folder, or
+    /// made-up values for the simulator.
+    fn start_feed(&mut self, ctx: egui::Context) -> Option<Feed> {
+        let hw = match (self.sim, &self.pci_slot) {
+            (Some(_), _) => None,
+            (None, Some(slot)) => match sensors::find(slot) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    self.log.push(Level::Warn, format!("No driver sensors, so only the VRM rails can be shown: {e}"));
+                    self.mon.drv_error = Some(e);
+                    return None;
+                }
+            },
+            (None, None) => {
+                self.mon.drv_error = Some("the card's PCI slot is unknown".into());
+                return None;
+            }
+        };
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let period_ms = Arc::new(AtomicU64::new(1000 / self.cfg.polling_hz() as u64));
+        let (st, pm) = (stop.clone(), period_ms.clone());
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            while !st.load(Ordering::Relaxed) {
+                let at = Instant::now();
+                let r = match &hw {
+                    Some(h) => h.read(),
+                    None => sensors::simulated(t0.elapsed().as_secs_f64()),
+                };
+                if tx.send((at, r)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                while !st.load(Ordering::Relaxed) && at.elapsed() < Duration::from_millis(pm.load(Ordering::Relaxed)) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        Some(Feed { rx, stop, period_ms })
     }
 
     /// Sends a command. `wait` marks commands the user waits on (spinner,
@@ -279,6 +332,10 @@ impl App {
     }
 
     fn drain(&mut self) {
+        let readings: Vec<(Instant, Reading)> = self.feed.as_ref().map(|f| f.rx.try_iter().collect()).unwrap_or_default();
+        for (at, r) in readings {
+            self.drv_sample(at, r);
+        }
         let mut msgs = Vec::new();
         if let Some(c) = &self.conn {
             while let Ok(m) = c.rx.try_recv() {
@@ -296,7 +353,6 @@ impl App {
                     if self.page == Page::Card {
                         self.page = Page::Tune;
                     }
-                    self.read_power(true);
                 }
                 Msg::Settings(s) => {
                     // Keep what the user typed; drop edits that now match the card.
@@ -334,39 +390,6 @@ impl App {
                     self.queue.pop_front();
                 }
             }
-        }
-    }
-
-    /// Reads the card's power limit from the driver, at most every 3 s.
-    fn read_power(&mut self, now: bool) {
-        let Some(slot) = self.pci_slot.clone() else { return };
-        if !now && self.power.at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-            return;
-        }
-        let r = power::read_cap(&slot);
-        let changed = match (&self.power.read, &r) {
-            (Some(Ok(a)), Ok(b)) => a.watts != b.watts,
-            (Some(Err(_)), Err(_)) => false,
-            _ => true,
-        };
-        if changed {
-            match &r {
-                Ok(c) => self.log.push(Level::Info, format!("Power limit from the driver: {:.0} W.", c.watts)),
-                Err(e) => self.log.push(Level::Warn, format!("Cannot read the power limit: {e}")),
-            }
-        }
-        self.power = Power { read: Some(r), at: Some(Instant::now()) };
-    }
-
-    /// The power limit used by current correction: a saved override, or the
-    /// driver's value. None means no correction.
-    fn power_limit(&self) -> Option<f64> {
-        if let Some(w) = self.cfg.power_override() {
-            return Some(w as f64);
-        }
-        match &self.power.read {
-            Some(Ok(c)) => Some(c.watts),
-            _ => None,
         }
     }
 
@@ -424,22 +447,15 @@ impl App {
         let (w, ma) = (tel.watts(), tel.milliamps);
         let mut cor = None;
         // Every rail is corrected with its own stock and current IGain.
-        if self.cfg.flag("correct_power_current") {
+        if self.cfg.correction_on() {
             let reg = self.live.get(&Setting::new(rail, Kind::IGain));
             if let (Some(stock), Some(reg)) = (self.stock(rail), reg) {
-                let ig = pmbus::igain(*reg);
-                cor = if self.cfg.rgt_correction() {
-                    self.power_limit().map(|limit| rgt::telemetry::correct(w, ma, ig, stock, limit))
-                } else {
-                    Some(rgt::telemetry::correct_ratio(w, ma, ig, stock))
-                };
+                cor = Some(rgt::telemetry::correct_ratio(w, ma, pmbus::igain(*reg), stock));
             }
         }
         let rails = self.gpu.map(|g| g.rails()).unwrap_or_default();
         let hz = self.cfg.polling_hz();
-        if let Err(e) = self.mon.sample(rail, at, tel, cor, rails, hz) {
-            self.log.push(Level::Error, e);
-        }
+        self.mon.sample(rail, at, tel, cor, rails, hz);
     }
 
     fn look(&mut self, ctx: &egui::Context) {
@@ -455,9 +471,9 @@ impl App {
             self.applied_look = Some((theme, zoom));
         }
         let title = match (self.gpu, self.sim) {
-            (Some(g), Some(_)) => format!("RGT - simulated {g}"),
-            (Some(g), None) => format!("RGT - {g} {}", self.pci_slot.clone().unwrap_or_default()),
-            _ => "RGT - RDNA GPU Tuner".into(),
+            (Some(g), Some(_)) => format!("RustyRGT - simulated {g}"),
+            (Some(g), None) => format!("RustyRGT - {g} {}", self.pci_slot.clone().unwrap_or_default()),
+            _ => "RustyRGT".into(),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -484,9 +500,6 @@ impl App {
             self.connect(Some(g), ctx);
         }
         self.drain();
-        if self.connected() {
-            self.read_power(false);
-        }
         self.look(ctx);
         self.shortcuts(ctx);
         if !self.connected() && self.page.needs_card() {
@@ -515,6 +528,9 @@ impl App {
             });
         });
         self.confirm(ctx);
+        if self.mon.overlay && self.feed.is_some() {
+            self.overlay(ctx);
+        }
         self.sync_poll();
     }
 
@@ -523,7 +539,7 @@ impl App {
         egui::TopBottomPanel::top("header").frame(egui::Frame::new().fill(p.win).inner_margin(egui::Margin::symmetric(16, 9)))
             .show_separator_line(true).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("RGT").strong().size(15.0));
+                ui.label(RichText::new("RustyRGT").strong().size(15.0));
                 ui.add_space(4.0);
                 let (text, c) = match (self.gpu, self.sim) {
                     (Some(g), Some(_)) => (format!("Simulated {g}"), p.warn),
@@ -744,10 +760,10 @@ fn main() -> eframe::Result {
         std::process::exit(2)
     });
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([760.0, 520.0]).with_title("RGT - RDNA GPU Tuner"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([760.0, 520.0]).with_title("RustyRGT").with_app_id("rustyrgt"),
         ..Default::default()
     };
-    eframe::run_native("RGT - RDNA GPU Tuner", opts, Box::new(move |cc| {
+    eframe::run_native("RustyRGT", opts, Box::new(move |cc| {
         style::install(&cc.egui_ctx);
         let mut app = App::new(cfg, session::data_dir());
         app.startup_sim = sim;
