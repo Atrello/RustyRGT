@@ -10,6 +10,7 @@ pub mod firmware;
 pub mod gpu;
 pub mod i2c;
 pub mod pmbus;
+pub mod power;
 pub mod profile;
 pub mod session;
 pub mod settings;

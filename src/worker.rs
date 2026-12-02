@@ -44,6 +44,9 @@ pub enum Msg {
     Error(String),
     /// Connection closed; reconnect needed.
     Fatal(String),
+    /// Sent once after every command has been handled (including the first
+    /// read on connect), so the GUI knows when the worker is idle.
+    Idle,
 }
 
 pub fn run(
@@ -125,6 +128,9 @@ pub fn run(
                     Ok(s) => send(Msg::Settings(s)),
                     Err(e) => send(Msg::Error(e.to_string())),
                 }
+            }
+            if !t.vr.poisoned() {
+                send(Msg::Idle);
             }
         }
         if !poll.rails.is_empty() && Instant::now() >= next {

@@ -71,6 +71,7 @@ pub enum State {
     Partial,
 }
 
+#[derive(Clone)]
 pub struct Status {
     pub state: State,
     /// Ok = this system may install. Err = why not.

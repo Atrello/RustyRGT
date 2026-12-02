@@ -25,6 +25,17 @@ pub fn correct(power: f64, ma: f64, igain: u16, stock: u16, max_power: f64) -> (
     (power * f, ma * f)
 }
 
+/// Plain IGain correction: the controller's current reading scales with
+/// IGain, so the true value is the reading times stock / current IGain, at
+/// every load. Works in both directions. (power W, current mA).
+pub fn correct_ratio(power: f64, ma: f64, igain: u16, stock: u16) -> (f64, f64) {
+    if igain == 0 || stock == 0 {
+        return (power, ma);
+    }
+    let f = stock as f64 / igain as f64;
+    (power * f, ma * f)
+}
+
 pub struct Log {
     f: File,
     pub path: PathBuf,
@@ -63,6 +74,15 @@ mod tests {
         assert_eq!(correct(400.0, 1000.0, 341, 682, 327.0), (800.0, 2000.0));
         assert_eq!(correct(166.0, 100.0, 341, 682, 327.0), (249.0, 150.0)); // halfway
         assert_eq!(correct(400.0, 1000.0, 700, 683, 327.0), (400.0, 1000.0)); // never below raw
+    }
+
+    #[test]
+    fn ratio_correction() {
+        assert_eq!(correct_ratio(100.0, 1000.0, 600, 600), (100.0, 1000.0));
+        assert_eq!(correct_ratio(100.0, 1000.0, 341, 682), (200.0, 2000.0));
+        assert_eq!(correct_ratio(4.0, 1000.0, 341, 682), (8.0, 2000.0), "no ramp at low load");
+        assert_eq!(correct_ratio(100.0, 1000.0, 1366, 683), (50.0, 500.0), "above stock reads high");
+        assert_eq!(correct_ratio(100.0, 1000.0, 0, 683), (100.0, 1000.0));
     }
 
     #[test]

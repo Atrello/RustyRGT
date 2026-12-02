@@ -43,6 +43,21 @@ impl Settings {
         self.v.get("polling_rate").and_then(Value::as_u64).filter(|h| (1..=5).contains(h)).unwrap_or(1) as u32
     }
 
+    /// GUI size in percent.
+    pub fn zoom_percent(&self) -> u32 {
+        self.v.get("ui_zoom").and_then(Value::as_u64).filter(|z| (50..=300).contains(z)).unwrap_or(100) as u32
+    }
+
+    /// A power limit typed by the user for RGT.py-style correction, in watts.
+    pub fn power_override(&self) -> Option<u32> {
+        self.v.get("power_limit_override_w")?.as_u64().filter(|w| *w > 0).and_then(|w| u32::try_from(w).ok())
+    }
+
+    /// "ratio" (default) or "rgt" (RGT.py's power-ramped formula).
+    pub fn rgt_correction(&self) -> bool {
+        self.text("correction_mode").as_deref() == Some("rgt")
+    }
+
     pub fn stock_igain(&self, r: Rail) -> Option<u16> {
         let n = self.v.get("stock_igain")?.get(r.key())?.as_u64()?;
         u16::try_from(n).ok().filter(|n| (1..=2047).contains(n))

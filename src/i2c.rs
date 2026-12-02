@@ -342,6 +342,10 @@ pub struct SimBus {
     flip: bool,
     /// Fail every write to this (addr, page, reg) with EIO.
     pub reject_writes: Vec<(u16, u8, u8)>,
+    /// READ_VOUT/READ_IOUT return moving, plausible readings (GUI demo).
+    /// Reads only; never affects writes or settings registers.
+    pub wobble: bool,
+    tick: u32,
 }
 
 impl SimBus {
@@ -412,6 +416,26 @@ impl SimBus {
         Ok(())
     }
 
+    fn wobble_reading(&mut self, addr: u16, page: u8, cmd: u8) -> u16 {
+        self.tick = self.tick.wrapping_add(1);
+        let (mv, amps) = match (addr, page) {
+            (0x22, 0) => (1000.0, 240.0),
+            (0x24, 0) => (900.0, 22.0),
+            (0x24, 1) => (750.0, 3.0),
+            (0x26, 0) => (1350.0, 18.0),
+            (0x26, 1) => (850.0, 10.0),
+            _ => (900.0, 15.0),
+        };
+        let t = self.tick as f64 * 0.05 + addr as f64 + page as f64 * 3.0;
+        let load = 0.75 + 0.2 * t.sin() + 0.05 * (t * 3.7).sin();
+        if cmd == 0x8B {
+            ((mv * (0.97 + 0.03 * load)) * 256.0 / 1000.0) as u16 & 0x3FF // direct mode
+        } else {
+            let mant = ((amps * load * 4.0) as u16).min(1023); // LINEAR11, exponent -2
+            (0x1E << 11) | mant
+        }
+    }
+
     fn cur_page(&self, addr: u16) -> u8 {
         *self.page.get(&addr).unwrap_or(&0)
     }
@@ -439,6 +463,9 @@ impl Bus for SimBus {
             return Ok(0xFFFF);
         }
         let p = self.cur_page(addr);
+        if self.wobble && (cmd == 0x8B || cmd == 0x8C) {
+            return Ok(self.wobble_reading(addr, p, cmd));
+        }
         let v = *self.regs.get(&(addr, p, cmd)).unwrap_or(&0);
         self.flip = !self.flip;
         Ok(if self.noisy && self.flip && cmd != 0x9A { v ^ 1 } else { v })

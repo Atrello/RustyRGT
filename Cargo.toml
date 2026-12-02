@@ -18,7 +18,7 @@ path = "src/bin/probe.rs"
 
 [[bin]]
 name = "rgt-gui"
-path = "src/bin/gui.rs"
+path = "src/gui/main.rs"
 required-features = ["gui"]
 
 [features]
