@@ -94,7 +94,6 @@ fn every_page_draws_in_every_look() {
         t.until(|a| a.mon.total.now.is_some() && a.mon.drv.len() > 1);
         t.a.mon.groups = [monitor::Group::Power, monitor::Group::Temps, monitor::Group::Voltage, monitor::Group::Current,
             monitor::Group::Clocks, monitor::Group::Scaling].into_iter().collect();
-        t.a.mon.overlay = true;
         t.a.mon.calc_want = "350".into();
         t.draft(CORE_VID, "-50");
         t.draft(MEM_VID, "7");
@@ -453,4 +452,22 @@ fn igain_above_stock_is_never_scaled_down() {
     let d = t.a.mon.drv_now.unwrap();
     assert_eq!(d.cor_w, d.r.power_w);
     assert_eq!(d.used, Some(1.0));
+}
+
+#[test]
+fn mangohud_mode_writes_its_own_config_and_blanks_on_disconnect() {
+    let mut t = T::sim("mangohud", GpuType::Rdna3);
+    t.a.mon.mh_dir = t.dir.join("mh");
+    t.a.set_mangohud(true);
+    let conf = fs::read_to_string(t.a.mangohud_conf()).unwrap();
+    assert!(t.a.mangohud_conf().starts_with(&t.dir), "next to RustyRGT's settings, never MangoHud's own");
+    assert!(conf.contains("legacy_layout=0") && conf.matches("exec=").count() == 6, "{conf}");
+    let n = t.a.mon.drv.len();
+    t.until(|a| a.mon.drv.len() > n + 1);
+    let power = fs::read_to_string(t.a.mon.mh_dir.join("power")).unwrap();
+    assert!(power.ends_with(" W") && power != "- W", "{power}");
+    t.a.disconnect();
+    assert_eq!(fs::read_to_string(t.a.mon.mh_dir.join("power")).unwrap(), "-");
+    t.a.set_mangohud(false);
+    assert!(!t.a.cfg.flag("mangohud_feed"));
 }

@@ -198,6 +198,7 @@ impl App {
 
     fn close(&mut self) {
         self.mon.stop_log();
+        self.blank_mangohud();
         // Dropping the sender ends the worker after its current access, so a
         // write is never cut off half way.
         if let Some(mut c) = self.conn.take() {
@@ -528,9 +529,6 @@ impl App {
             });
         });
         self.confirm(ctx);
-        if self.mon.overlay && self.feed.is_some() {
-            self.overlay(ctx);
-        }
         self.sync_poll();
     }
 

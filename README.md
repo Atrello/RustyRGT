@@ -38,7 +38,10 @@ GPU telemetry only, read-only, at the Monitor rate set in Settings.
   stock / set IGain.
 - CSV log in GPM's columns plus three per rail, with an info file listing what the card was set to.
 - Power limit calculator: what the driver's limit really allows after correction, and the reverse.
-- Overlay: a small always-on-top window. Wayland compositors may ignore "always on top".
+- MangoHud mode: shows board power (corrected), hotspot, core voltage, scaling, memory temperature and shader clock
+  inside games through MangoHud. RustyRGT writes its own MangoHud config (a copy of your MangoHud.conf plus its
+  lines) next to its settings; start games with the launch option it gives, e.g.
+  `MANGOHUD_CONFIGFILE="$HOME/.config/rgt/mangohud.conf" mangohud %command%`. Values older than 5 s show "-".
 
 ## Differences from RGT.py
 

@@ -31,6 +31,11 @@ impl Settings {
             .map_err(|e| format!("cannot save settings: {e}"))
     }
 
+    /// The folder the settings file is in.
+    pub fn dir(&self) -> PathBuf {
+        self.path.parent().map(PathBuf::from).unwrap_or_default()
+    }
+
     pub fn text(&self, key: &str) -> Option<String> {
         self.v.get(key)?.as_str().map(str::to_string)
     }

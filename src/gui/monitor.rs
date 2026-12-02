@@ -1,6 +1,6 @@
 //! Monitor: the driver's GPU sensors with GPM's power correction, peaks and
 //! graph groups, the VRM rails read over I2C (only the rails switched on are
-//! polled), a CSV log, a power limit calculator and an always-on-top overlay.
+//! polled), a CSV log, a power limit calculator and MangoHud mode.
 
 use crate::style::{self, Pal};
 use crate::{open_path, App, Level};
@@ -145,8 +145,9 @@ pub(crate) struct Mon {
     pub drv_error: Option<String>,
     pub peaks: Peaks,
     pub groups: BTreeSet<Group>,
-    pub overlay: bool,
     pub calc_want: String,
+    /// Folder of the MangoHud feed files.
+    pub mh_dir: PathBuf,
 }
 
 impl Mon {
@@ -160,7 +161,7 @@ impl Mon {
             series: BTreeMap::new(), total: Series::default(), latest: BTreeMap::new(),
             began: Instant::now(), sent: Poll::default(),
             drv: VecDeque::new(), drv_now: None, drv_error: None, peaks: Peaks::default(),
-            groups: [Group::Power, Group::Temps].into_iter().collect(), overlay: false, calc_want: String::new(),
+            groups: [Group::Power, Group::Temps].into_iter().collect(), calc_want: String::new(), mh_dir: rgt::mangohud::dir(data),
         }
     }
 
@@ -176,7 +177,6 @@ impl Mon {
         self.on.clear();
         self.total_on = false;
         self.paused = false;
-        self.overlay = false;
         self.drv_error = None;
         self.clear();
         self.peaks = Peaks::default();
@@ -461,6 +461,34 @@ impl App {
         if let Err(e) = self.mon.drv_sample(at, r, ig, self.cfg.correction_on(), rails) {
             self.log.push(Level::Error, e);
         }
+        if self.cfg.flag("mangohud_feed") {
+            let v = self.overlay_values();
+            if let Err(e) = rgt::mangohud::write(&self.mon.mh_dir, &v) {
+                self.save_cfg("mangohud_feed", json!(false));
+                self.log.push(Level::Error, format!("MangoHud feed stopped: {e}"));
+            }
+        }
+    }
+
+    /// Values for MangoHud, with units, in the order of mangohud::FIELDS.
+    pub(crate) fn overlay_values(&self) -> [Option<String>; 6] {
+        let d = self.mon.drv_now;
+        let f = |v: Option<f64>, dec: usize, u: &str| v.filter(|v| v.is_finite()).map(|v| format!("{v:.dec$}{u}"));
+        [
+            f(d.and_then(|d| d.power()), 0, " W"),
+            f(d.and_then(|d| d.r.hotspot_c), 0, " °C"),
+            f(d.and_then(|d| d.r.core_mv), 0, " mV"),
+            f(d.and_then(|d| d.used), 2, ""),
+            f(d.and_then(|d| d.r.mem_c), 0, " °C"),
+            f(d.and_then(|d| d.r.sclk_mhz), 0, " MHz"),
+        ]
+    }
+
+    /// Shows "-" in MangoHud, so it never keeps showing old values.
+    pub(crate) fn blank_mangohud(&mut self) {
+        if self.cfg.flag("mangohud_feed") {
+            let _ = rgt::mangohud::write(&self.mon.mh_dir, &Default::default());
+        }
     }
 
     /// Why board power is shown uncorrected, if it is.
@@ -537,9 +565,10 @@ impl App {
                 if style::ghost(ui, true, "Reset peaks").clicked() {
                     self.mon.peaks = Peaks::default();
                 }
-                let ov = if self.mon.overlay { "Hide overlay" } else { "Overlay" };
-                if style::ghost(ui, self.feed.is_some(), ov).on_hover_text("A small window that stays on top of games. Drag it to move it.").clicked() {
-                    self.mon.overlay = !self.mon.overlay;
+                let on = self.cfg.flag("mangohud_feed");
+                let t = if on { "MangoHud mode on" } else { "MangoHud mode" };
+                if style::ghost(ui, true, t).on_hover_text("Show these readings in games through MangoHud").clicked() {
+                    self.set_mangohud(!on);
                 }
                 egui::ComboBox::from_id_salt("window").width(80.0).selected_text(window_name(self.mon.window)).show_ui(ui, |ui| {
                     for w in [30, 120, 300, 600] {
@@ -554,6 +583,8 @@ impl App {
         ui.add_space(8.0);
         self.calc_box(ui, p);
         ui.add_space(8.0);
+        self.mangohud_row(ui, p);
+        ui.add_space(4.0);
         self.log_row(ui, p);
     }
 
@@ -743,58 +774,6 @@ impl App {
         });
     }
 
-    /// GPM's overlay: a small borderless window kept above other windows.
-    pub(crate) fn overlay(&mut self, ctx: &egui::Context) {
-        let d = self.mon.drv_now;
-        let items = [
-            ("Power", d.and_then(|d| d.power()), 0, "W"),
-            ("Hotspot", d.and_then(|d| d.r.hotspot_c), 0, "°C"),
-            ("Core", d.and_then(|d| d.r.core_mv), 0, "mV"),
-            ("Scaling", d.and_then(|d| d.used), 2, "x"),
-            ("Memory", d.and_then(|d| d.r.mem_c), 0, "°C"),
-            ("Clock", d.and_then(|d| d.r.sclk_mhz), 0, "MHz"),
-        ];
-        let body = move |ui: &mut egui::Ui| {
-            egui::Grid::new("ov").num_columns(6).spacing([10.0, 2.0]).show(ui, |ui| {
-                for (i, (name, v, dec, u)) in items.iter().enumerate() {
-                    ui.label(RichText::new(*name).size(11.0).color(Color32::from_gray(150)));
-                    ui.label(RichText::new(format!("{} {u}", num(*v, *dec))).monospace().size(13.0).color(Color32::from_gray(235)));
-                    if i == 2 {
-                        ui.end_row();
-                    }
-                }
-            });
-        };
-        let id = egui::ViewportId::from_hash_of("rustyrgt-overlay");
-        let vb = egui::ViewportBuilder::default()
-            .with_title("RustyRGT overlay")
-            .with_app_id("rustyrgt-overlay")
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_inner_size([420.0, 56.0]);
-        let close = ctx.show_viewport_immediate(id, vb, |ctx, class| {
-            if class == egui::ViewportClass::Embedded {
-                let mut open = true;
-                egui::Window::new("Overlay").open(&mut open).resizable(false).show(ctx, |ui| body(ui));
-                return !open;
-            }
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_black_alpha(235)).inner_margin(8)).show(ctx, |ui| {
-                let r = ui.interact(ui.max_rect(), ui.id().with("drag"), egui::Sense::click_and_drag());
-                if r.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                body(ui);
-                r.on_hover_text("Drag to move. Double-click to close.").double_clicked()
-            })
-            .inner
-                || ctx.input(|i| i.viewport().close_requested())
-        });
-        if close {
-            self.mon.overlay = false;
-        }
-    }
-
     fn rail_card(&mut self, ui: &mut egui::Ui, p: Pal, r: Rail, window: f64, corr_on: bool) {
         let m = self.mon.metric;
         style::box_frame(p).show(ui, |ui| {
@@ -843,6 +822,59 @@ impl App {
                     ui.add_space(64.0);
                 }
             }
+        });
+    }
+
+    /// Switches MangoHud mode. On: writes RustyRGT's MangoHud config (from a
+    /// copy of the user's) and starts feeding values. Off: shows "-".
+    pub(crate) fn set_mangohud(&mut self, on: bool) {
+        if on {
+            let user = rgt::mangohud::user_config_path().and_then(|p| std::fs::read_to_string(p).ok());
+            if let Err(e) = rgt::mangohud::write_config(&self.mangohud_conf(), user.as_deref(), &self.mon.mh_dir) {
+                self.log.push(Level::Error, format!("Cannot write the MangoHud config: {e}"));
+                return;
+            }
+            let from = if user.is_some() { ", with your MangoHud.conf copied in" } else { "" };
+            self.log.push(Level::Info, format!("MangoHud mode on. Config written to {}{from}.", self.mangohud_conf().display()));
+        } else {
+            let _ = rgt::mangohud::write(&self.mon.mh_dir, &Default::default());
+            self.log.push(Level::Info, "MangoHud mode off.");
+        }
+        self.save_cfg("mangohud_feed", json!(on));
+    }
+
+    /// RustyRGT's own MangoHud config, next to its settings.
+    pub(crate) fn mangohud_conf(&self) -> PathBuf {
+        self.cfg.dir().join("mangohud.conf")
+    }
+
+    /// Shown while MangoHud mode is on: how to start a game with it.
+    fn mangohud_row(&mut self, ui: &mut egui::Ui, p: Pal) {
+        if !self.cfg.flag("mangohud_feed") {
+            return;
+        }
+        style::box_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            style::label(ui, "MangoHud mode");
+            let launch = rgt::mangohud::launch_option(&self.mangohud_conf());
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Start games with this launch option:");
+                ui.add(egui::Label::new(RichText::new(&launch).monospace().size(12.0)).truncate());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy launch option").clicked() {
+                    ui.ctx().copy_text(launch.clone());
+                    self.log.push(Level::Info, "Launch option copied. In Steam: game Properties, Launch Options.");
+                }
+                if style::ghost(ui, true, "Copy config lines").on_hover_text("Only the RustyRGT lines, to add to a MangoHud config yourself").clicked() {
+                    ui.ctx().copy_text(rgt::mangohud::config_lines(&self.mon.mh_dir));
+                }
+                if style::ghost(ui, true, "Open config").clicked() {
+                    open_path(&self.mangohud_conf());
+                }
+            });
+            style::muted(ui, "Keep RustyRGT open and connected while you play. Without it the lines show \"-\". \
+                Changed your own MangoHud.conf? Switch MangoHud mode off and on to copy it in again.");
         });
     }
 
