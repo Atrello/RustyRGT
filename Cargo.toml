@@ -17,8 +17,17 @@ path = "src/main.rs"
 name = "rgt-probe"
 path = "src/bin/probe.rs"
 
+[[bin]]
+name = "rgt-gui"
+path = "src/bin/gui.rs"
+required-features = ["gui"]
+
+[features]
+gui = ["dep:eframe"]
+
 [dependencies]
 serde_json = "1"
+eframe = { version = "0.31", optional = true }
 
 [profile.release]
 panic = "abort"

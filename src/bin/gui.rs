@@ -1,0 +1,241 @@
+//! rgt-gui: first GUI version. Shows settings and telemetry and previews
+//! changes. It opens the bus with Policy::ReadOnly, so it cannot write a
+//! setting. Starts on the simulated card; the real card needs a click.
+
+use eframe::egui;
+use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
+use rgt::i2c::{self, Bus, LinuxBus, SimBus};
+use rgt::tuner::{Snapshot, Telemetry, Tuner};
+use rgt::vr::{Policy, Vr};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
+type AnyBus = Box<dyn Bus + Send>;
+
+enum Cmd {
+    Refresh,
+    Poll(bool),
+}
+
+enum Msg {
+    Connected(GpuType),
+    Settings(Snapshot),
+    Telemetry(Rail, Telemetry),
+    Error(String),
+}
+
+fn open(sim: bool) -> Result<AnyBus, String> {
+    if sim {
+        return Ok(Box::new(SimBus::rdna3()));
+    }
+    let a = i2c::find_smu_adapter(0)
+        .map_err(|e| e.to_string())?
+        .ok_or("no 'AMDGPU SMU 0' I2C adapter found")?;
+    let bus = LinuxBus::open(a.number).map_err(|e| format!("/dev/i2c-{}: {e}", a.number))?;
+    Ok(Box::new(bus))
+}
+
+/// Owns the bus. Any error stops polling, so a failing bus is never hammered.
+fn worker(sim: bool, rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
+    let send = |m| {
+        let _ = tx.send(m);
+        ctx.request_repaint();
+    };
+    let mut t = match open(sim)
+        .and_then(|b| Tuner::connect(Vr::new(b, Policy::ReadOnly)).map_err(|e| e.to_string()))
+    {
+        Ok(t) => t,
+        Err(e) => return send(Msg::Error(e)),
+    };
+    send(Msg::Connected(t.gpu));
+    let mut polling = false;
+    let mut pending = Some(Cmd::Refresh);
+    loop {
+        match pending.take() {
+            Some(Cmd::Refresh) => match t.snapshot() {
+                Ok(s) => send(Msg::Settings(s)),
+                Err(e) => send(Msg::Error(e.to_string())),
+            },
+            Some(Cmd::Poll(on)) => polling = on,
+            None => {}
+        }
+        if polling {
+            for &r in t.gpu.rails() {
+                match t.telemetry(r) {
+                    Ok(v) => send(Msg::Telemetry(r, v)),
+                    Err(e) => {
+                        polling = false;
+                        send(Msg::Error(format!("{}: {e}. Polling stopped.", r.name())));
+                        break;
+                    }
+                }
+            }
+        }
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(c) => pending = Some(c),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+#[derive(Default)]
+struct App {
+    sim: bool,
+    link: Option<(Sender<Cmd>, Receiver<Msg>)>,
+    gpu: Option<GpuType>,
+    settings: Snapshot,
+    telemetry: BTreeMap<Rail, Telemetry>,
+    edits: BTreeMap<Setting, String>,
+    polling: bool,
+    error: Option<String>,
+}
+
+impl App {
+    fn connect(&mut self, sim: bool, ctx: &egui::Context) {
+        let (ctx2, (ctx_tx, ctx_rx), (msg_tx, msg_rx)) = (ctx.clone(), channel(), channel());
+        *self = App { sim, link: Some((ctx_tx, msg_rx)), ..Default::default() };
+        thread::spawn(move || worker(sim, ctx_rx, msg_tx, ctx2));
+    }
+
+    fn send(&self, c: Cmd) {
+        if let Some((tx, _)) = &self.link {
+            let _ = tx.send(c);
+        }
+    }
+
+    fn drain(&mut self) {
+        let Some((_, rx)) = &self.link else { return };
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Msg::Connected(g) => self.gpu = Some(g),
+                Msg::Settings(s) => self.settings = s,
+                Msg::Telemetry(r, t) => {
+                    self.telemetry.insert(r, t);
+                }
+                Msg::Error(e) => {
+                    self.polling = false;
+                    self.error = Some(e);
+                }
+            }
+        }
+    }
+}
+
+/// What a typed value would do, using the same limits as the CLI.
+fn preview(s: Setting, reg: u16, text: &str) -> Result<String, String> {
+    let v: i64 = text.trim().trim_start_matches('+').parse().map_err(|_| "not a whole number".to_string())?;
+    let (field, cautions) = gpu::validate(s, v)?;
+    let new = (reg & !s.field_mask()) | field;
+    let mut out = format!("{} (0x{reg:04X} -> 0x{new:04X})", s.describe(field));
+    for c in cautions {
+        out += &format!("  CAUTION: {}", c.0);
+    }
+    Ok(out)
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.drain();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Simulated card").clicked() {
+                    self.connect(true, ctx);
+                }
+                if ui.button("Connect to real card (reads + page selects)").clicked() {
+                    self.connect(false, ctx);
+                }
+                ui.label(match self.gpu {
+                    Some(g) => format!("{g}, {}, read-only", if self.sim { "SIMULATED" } else { "real card" }),
+                    None => "not connected".into(),
+                });
+            });
+            if let Some(e) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            if self.gpu.is_none() {
+                return;
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading("Settings");
+                    if ui.button("Refresh").clicked() {
+                        self.send(Cmd::Refresh);
+                    }
+                });
+                ui.label("Typing a value only previews it. This version cannot write.");
+                egui::Grid::new("settings").striped(true).show(ui, |ui| {
+                    for (&s, &reg) in &self.settings {
+                        ui.label(s.label());
+                        ui.label(s.describe(reg & s.field_mask()));
+                        let text = self.edits.entry(s).or_default();
+                        ui.add(egui::TextEdit::singleline(text).desired_width(70.0).hint_text(
+                            if s.kind() == Kind::Vid { "mV" } else { "value" },
+                        ));
+                        if !text.trim().is_empty() {
+                            match preview(s, reg, text) {
+                                Ok(p) => ui.label(p),
+                                Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
+                            };
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.separator();
+                ui.heading("Telemetry");
+                if ui.checkbox(&mut self.polling, "Poll about once a second").changed() {
+                    self.send(Cmd::Poll(self.polling));
+                }
+                egui::Grid::new("telemetry").striped(true).show(ui, |ui| {
+                    for (r, t) in &self.telemetry {
+                        ui.label(r.name());
+                        ui.label(format!("{:.0} mV", t.millivolts));
+                        ui.label(format!("{:.2} A", t.milliamps / 1000.0));
+                        ui.label(format!("{:.2} W", t.watts()));
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    eframe::run_native(
+        "RGT (Rust)",
+        eframe::NativeOptions::default(),
+        Box::new(|cc| {
+            let mut app = App::default();
+            app.connect(true, &cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_uses_limits_and_keeps_other_bits() {
+        let s = Setting::new(Rail::Gfx, Kind::IGain);
+        assert!(preview(s, 0x22AB, "600").unwrap().contains("0x2258"));
+        assert!(preview(s, 0x22AB, "4000").is_err());
+        assert!(preview(s, 0x22AB, "x").is_err());
+    }
+
+    #[test]
+    fn worker_reads_simulated_card() {
+        let (_tx, rx) = channel::<Cmd>();
+        let (mtx, mrx) = channel();
+        thread::spawn(move || worker(true, rx, mtx, egui::Context::default()));
+        assert!(matches!(mrx.recv_timeout(Duration::from_secs(5)), Ok(Msg::Connected(GpuType::Rdna3))));
+        match mrx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Msg::Settings(s)) => assert_eq!(s.len(), 10),
+            _ => panic!("no snapshot"),
+        }
+    }
+}

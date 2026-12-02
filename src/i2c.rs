@@ -77,6 +77,22 @@ pub trait Bus {
     fn write_word_data(&mut self, addr: u16, cmd: u8, value: u16) -> Result<(), BusError>;
 }
 
+/// Lets callers pick the real or simulated bus at run time.
+impl Bus for Box<dyn Bus + Send> {
+    fn read_byte_data(&mut self, addr: u16, cmd: u8) -> Result<u8, BusError> {
+        (**self).read_byte_data(addr, cmd)
+    }
+    fn read_word_data(&mut self, addr: u16, cmd: u8) -> Result<u16, BusError> {
+        (**self).read_word_data(addr, cmd)
+    }
+    fn write_byte_data(&mut self, addr: u16, cmd: u8, value: u8) -> Result<(), BusError> {
+        (**self).write_byte_data(addr, cmd, value)
+    }
+    fn write_word_data(&mut self, addr: u16, cmd: u8, value: u16) -> Result<(), BusError> {
+        (**self).write_word_data(addr, cmd, value)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Linux i2c-dev
 // ---------------------------------------------------------------------------
