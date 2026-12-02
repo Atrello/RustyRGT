@@ -1,6 +1,6 @@
 [package]
 name = "rustyrgt"
-version = "0.1.0-alpha.1"
+version = "0.2.0-alpha.1"
 edition = "2021"
 description = "RustyRGT: RDNA GPU Tuner, a Rust port of RGT with a safety-first I2C layer"
 

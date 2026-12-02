@@ -1,5 +1,8 @@
 # RustyRGT
 
+> **0.2.0-alpha.1 is a major version change from 0.1:** a new GUI, GPU monitoring with Goose Power Monitor's
+> power correction, CSV logs and MangoHud mode. Power correction works differently from 0.1. See CHANGELOG.md.
+
 A Rust port of RGT (RDNA GPU Tuner) with a safety-first I2C layer. It adjusts
 voltage offset, IGain and (RDNA4) load-line gain on RDNA3/4 cards through the
 `AMDGPU SMU 0` I2C adapter, like RGT.py 1.2.8-alpha, and reads the same
