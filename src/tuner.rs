@@ -110,18 +110,12 @@ impl<B: Bus> Tuner<B> {
         Ok(t)
     }
 
-    /// Check every controller's ID with pure reads. Live mode needs the exact
-    /// words seen on the tested card.
+    /// Check every controller's ID with pure reads.
     pub fn validate(&mut self) -> Result<(), TunerError> {
         for &(addr, expected) in self.gpu.expected_ids() {
             let got = self.vr.read_unpaged(addr, pmbus::IC_DEVICE_ID)?;
             if !pmbus::id_has_byte(got, expected) {
                 return Err(TunerError::IdMismatch { addr, expected, got });
-            }
-            if self.vr.policy() == Policy::Live
-                && !self.gpu.exact_ids().is_some_and(|ids| ids.contains(&(addr, got)))
-            {
-                return Err(TunerError::Refused(format!("writing to controller 0x{addr:02X} ID 0x{got:04X} is untested")));
             }
         }
         Ok(())
@@ -145,14 +139,9 @@ impl<B: Bus> Tuner<B> {
             Setting::new(rail, crate::gpu::Kind::Vid),
             self.gpu,
         ))?;
-        let vout_raw = self.vr.read(addr, page, pmbus::READ_VOUT)?;
-        let iout_raw = self.vr.read(addr, page, pmbus::READ_IOUT)?;
-        // RGT.py assumes direct mode if the config read fails.
-        let direct = self
-            .vr
-            .read(addr, page, pmbus::MFR_VR_CONFIG2)
-            .map(|c| c & (1 << pmbus::VOUT_MODE_BIT) != 0)
-            .unwrap_or(true);
+        let v = self.vr.read_many(addr, page, &[pmbus::READ_VOUT, pmbus::READ_IOUT, pmbus::MFR_VR_CONFIG2])?;
+        let (vout_raw, iout_raw) = (v[0], v[1]);
+        let direct = v[2] & (1 << pmbus::VOUT_MODE_BIT) != 0;
         Ok(Telemetry {
             vout_raw,
             iout_raw,
@@ -250,11 +239,9 @@ mod tests {
         let _g = serial();
         assert_eq!(open(SimBus::rdna3(), Policy::ReadOnly).unwrap().gpu, GpuType::Rdna3);
         assert_eq!(open(SimBus::rdna4(), Policy::ReadOnly).unwrap().gpu, GpuType::Rdna4);
-        assert!(matches!(open(SimBus::rdna4(), Policy::Live), Err(TunerError::Refused(_))));
         let mut b = SimBus::rdna3();
-        b.regs.insert((0x26, 0, 0x9A), 0x5603);
-        assert!(open(b.clone(), Policy::ReadOnly).is_ok());
-        assert!(matches!(open(b, Policy::Live), Err(TunerError::Refused(_))), "exact ID for writing");
+        b.regs.insert((0x26, 0, 0x9A), 0x0099);
+        assert!(matches!(open(b, Policy::Live), Err(TunerError::IdMismatch { addr: 0x26, .. })));
         let mut b = SimBus::rdna3();
         b.regs.insert((0x22, 0, 0x9A), 0x1234);
         assert!(matches!(open(b, Policy::ReadOnly), Err(TunerError::UnknownGpu(0x1234))));
@@ -304,13 +291,13 @@ mod tests {
     #[test]
     fn every_legal_value_is_written_exactly_once_and_exactly() {
         let _g = serial();
-        for s in GpuType::Rdna3.settings() {
-            let l = s.location(GpuType::Rdna3).unwrap();
+        for (g, s) in [GpuType::Rdna3, GpuType::Rdna4].into_iter().flat_map(|g| g.settings().into_iter().map(move |s| (g, s))) {
+            let l = s.location(g).unwrap();
             for field in 0..=s.field_mask() {
                 if gpu::check_field(s, field).is_err() {
                     continue;
                 }
-                let mut b = SimBus::rdna3();
+                let mut b = if g == GpuType::Rdna3 { SimBus::rdna3() } else { SimBus::rdna4() };
                 // Other bits set on purpose: they must survive.
                 let before = (b.regs[&(l.addr, l.page, l.reg)] & s.field_mask()) | (0x5555 & !s.field_mask());
                 b.regs.insert((l.addr, l.page, l.reg), before);

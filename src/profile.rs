@@ -104,6 +104,7 @@ pub fn plan(raw: &RawProfile, gpu: GpuType, live: &Snapshot, stock: Option<&Snap
         }
         p.changes.push(Change { setting, field });
     }
+    p.changes.sort_by_key(|c| c.setting.apply_order());
     Ok(p)
 }
 

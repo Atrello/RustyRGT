@@ -8,6 +8,7 @@ use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
 use rgt::i2c::{self, Bus, LinuxBus, SimBus};
 use rgt::pmbus;
 use rgt::profile;
+use rgt::session::{self, data_dir, Why};
 use rgt::stop;
 use rgt::tuner::{Change, Snapshot, Tuner, TunerError};
 use rgt::vr::{Outcome, Policy, Vr};
@@ -15,7 +16,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 rgt: RDNA GPU Tuner (Rust port)
@@ -33,7 +34,7 @@ Commands that change the card (preview only unless --write):
                                rail: core|soc|usr|mem|ddci
                                vid in mV (5 mV steps), igain 1-2047, ll 0-255
   apply <profile.json> [--write] [--yes]
-  restore [FILE] [--write] [--yes]   default: this card's saved stock values
+  restore [FILE] [--write] [--yes]   default: the last automatic backup
   stock save                   save stock values once, right after a full
                                power-off and before any tuning
 
@@ -87,18 +88,6 @@ fn die(msg: &str) -> ! {
     exit(2)
 }
 
-fn data_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("rgt")
-}
-
-fn now() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-}
-
 fn confirm(prompt: &str) -> bool {
     print!("{prompt} Type yes to continue: ");
     let _ = io::stdout().flush();
@@ -115,12 +104,6 @@ fn open_linux(o: &Opts) -> (LinuxBus, i2c::Adapter) {
     eprintln!("Using /dev/i2c-{} (GPU {})", a.number, a.pci_slot().unwrap_or_default());
     let bus = LinuxBus::open(a.number).unwrap_or_else(|e| die(&format!("cannot open /dev/i2c-{}: {e}", a.number)));
     if o.write {
-        if !cfg!(feature = "live-writes") {
-            die("this build cannot write to a real card (needs the live-writes feature)");
-        }
-        if !a.is_tested_gpu() {
-            die("writing is only allowed on the tested GPU (1002:744c rev c8)");
-        }
         let others = bus.other_users();
         if !others.is_empty() {
             die(&format!("other programs have this bus open (PIDs {})", others.join(", ")));
@@ -129,17 +112,10 @@ fn open_linux(o: &Opts) -> (LinuxBus, i2c::Adapter) {
     (bus, a)
 }
 
-fn open_journal() -> std::fs::File {
-    let d = data_dir();
-    std::fs::create_dir_all(&d)
-        .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(d.join("write-journal.log")))
-        .unwrap_or_else(|e| die(&format!("cannot open the write journal: {e}")))
-}
-
 fn connect<B: Bus>(bus: B, policy: Policy) -> Tuner<B> {
     let mut vr = Vr::new(bus, policy);
     if policy == Policy::Live {
-        vr = vr.with_journal(open_journal());
+        vr = vr.with_journal(session::open_journal(&data_dir()).unwrap_or_else(|e| die(&e)));
     }
     match Tuner::connect(vr) {
         Ok(t) => {
@@ -211,9 +187,16 @@ fn run<B: Bus>(o: &Opts, bus: B, card: Option<String>) {
         "status" => cmd_status(&mut t),
         "telemetry" => cmd_telemetry(&mut t, o),
         "backup" => {
-            let snap = t.snapshot().unwrap_or_else(|e| die(&e.to_string()));
-            let path = o.args.get(1).map(PathBuf::from).unwrap_or_else(|| auto_backup_path());
-            write_backup(&path, &snap);
+            match o.args.get(1) {
+                Some(p) => {
+                    let snap = t.snapshot().unwrap_or_else(|e| die(&e.to_string()));
+                    write_backup(Path::new(p), &snap);
+                }
+                None => {
+                    let p = session::backup(&mut t, &data_dir(), Why::Change).unwrap_or_else(|e| die(&e));
+                    println!("Backup saved to {}", p.display());
+                }
+            }
         }
         "set" => {
             let [rail, kind, value] = [1, 2, 3].map(|i| o.args.get(i).cloned().unwrap_or_else(|| die("usage: rgt set <rail> <vid|igain|ll> <value>")));
@@ -227,20 +210,19 @@ fn run<B: Bus>(o: &Opts, bus: B, card: Option<String>) {
             let value: i64 = gpu::parse_value(&value).unwrap_or_else(|e| die(&e));
             let setting = Setting::new(rail, kind);
             let (field, cautions) = gpu::validate(setting, value, t.stock.as_ref().and_then(|s| s.get(&setting)).map(|v| v & setting.field_mask())).unwrap_or_else(|e| die(&e));
-            change(&mut t, o, vec![Change { setting, field }], cautions.into_iter().map(|c| c.0).collect(), vec![]);
+            change(&mut t, o, vec![Change { setting, field }], cautions.into_iter().map(|c| c.0).collect(), vec![], Why::Change);
         }
         "apply" | "restore" => {
             let path = match (cmd, o.args.get(1)) {
                 (_, Some(p)) => PathBuf::from(p),
-                ("restore", None) => stock_path.filter(|p| p.exists())
-                    .unwrap_or_else(|| die("no stock values saved for this card (rgt stock save)")),
+                ("restore", None) => session::latest_backup(&data_dir()).unwrap_or_else(|| die("no backup found")),
                 _ => die("usage: rgt apply <profile.json>"),
             };
             let raw = profile::load_raw(&path).unwrap_or_else(|e| die(&e));
             let live = t.snapshot().unwrap_or_else(|e| die(&e.to_string()));
             let plan = profile::plan(&raw, t.gpu, &live, t.stock.as_ref()).unwrap_or_else(|e| die(&e));
             println!("Profile: {}", path.display());
-            change(&mut t, o, plan.changes, plan.cautions.into_iter().map(|c| c.0).collect(), plan.notes);
+            change(&mut t, o, plan.changes, plan.cautions.into_iter().map(|c| c.0).collect(), plan.notes, if cmd == "restore" { Why::Restore } else { Why::Change });
         }
         other => die(&format!("unknown command {other}. Try --help")),
     }
@@ -301,10 +283,6 @@ fn cmd_telemetry<B: Bus>(t: &mut Tuner<B>, o: &Opts) {
     }
 }
 
-fn auto_backup_path() -> PathBuf {
-    data_dir().join("backups").join(format!("backup-{}.json", now()))
-}
-
 fn write_backup(path: &Path, snap: &Snapshot) {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", dir.display())));
@@ -313,7 +291,7 @@ fn write_backup(path: &Path, snap: &Snapshot) {
     println!("Backup saved to {}", path.display());
 }
 
-fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Vec<String>, notes: Vec<String>) {
+fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Vec<String>, notes: Vec<String>, why: Why) {
     let live = t.snapshot().unwrap_or_else(|e| die(&e.to_string()));
     println!("{:<24} {:>14} {:>14}", "setting", "now", "new");
     let mut any = false;
@@ -346,13 +324,11 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
         return;
     }
 
-    // Live: back up first; refuse to continue if the backup can't be saved.
-    write_backup(&auto_backup_path(), &live);
     if !o.yes && !confirm("\nThis writes to your GPU's voltage controllers.") {
         println!("Cancelled. Nothing was written.");
         return;
     }
-    let result = t.apply(&changes);
+    let result = session::apply(t, &data_dir(), &changes, why);
     let log = data_dir().join("write-journal.log");
     match result {
         Ok(applied) => {

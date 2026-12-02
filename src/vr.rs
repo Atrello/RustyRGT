@@ -227,6 +227,11 @@ impl<B: Bus> Vr<B> {
         self.retry(|s| s.paged(addr, page, |s| s.word(addr, reg)))
     }
 
+    /// Several single reads under one page select (telemetry).
+    pub fn read_many(&mut self, addr: u16, page: u8, regs: &[u8]) -> Result<Vec<u16>, VrError> {
+        self.retry(|s| s.paged(addr, page, |s| regs.iter().map(|&r| s.word(addr, r)).collect()))
+    }
+
     /// Paged read that must agree twice (settings).
     pub fn read_stable(&mut self, l: Loc) -> Result<u16, VrError> {
         self.retry(|s| s.paged(l.addr, l.page, |s| s.word_twice(l.addr, l.reg)))

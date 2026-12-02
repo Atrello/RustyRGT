@@ -183,9 +183,14 @@ impl Adapter {
         self.pci_path.as_ref().and_then(|p| fs::read_to_string(p.join(f)).ok()).unwrap_or_default().trim().to_string()
     }
 
-    /// The one GPU model writes may ever be tried on.
-    pub fn is_tested_gpu(&self) -> bool {
-        (self.pci("vendor"), self.pci("device"), self.pci("revision")) == ("0x1002".into(), "0x744c".into(), "0xc8".into())
+    /// "1002:744c rev c8", for display.
+    pub fn pci_id(&self) -> String {
+        let h = |f: &str| self.pci(f).trim_start_matches("0x").to_string();
+        format!("{}:{} rev {}", h("vendor"), h("device"), h("revision"))
+    }
+
+    pub fn vbios(&self) -> String {
+        self.pci("vbios_version")
     }
 
     /// Stable per-card ID, for the stock file name.

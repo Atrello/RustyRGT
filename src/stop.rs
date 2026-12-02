@@ -31,11 +31,21 @@ pub fn uninstall() {
     }
 }
 
+#[cfg(test)]
+thread_local!(static TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 pub fn requested() -> bool {
+    #[cfg(test)]
+    if TEST.get() {
+        return true;
+    }
     STOP.load(Ordering::SeqCst)
 }
 
-#[doc(hidden)]
-pub fn set_for_test(v: bool) {
+/// Simulator hook. Per thread in tests, so they cannot disturb each other.
+pub(crate) fn set_for_test(v: bool) {
+    #[cfg(test)]
+    TEST.set(v);
+    #[cfg(not(test))]
     STOP.store(v, Ordering::SeqCst);
 }

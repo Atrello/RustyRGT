@@ -43,14 +43,6 @@ impl GpuType {
         }
     }
 
-    /// Exact ID words seen on the one tested card. Live writes need these.
-    pub fn exact_ids(self) -> Option<&'static [(u16, u16)]> {
-        match self {
-            GpuType::Rdna3 => Some(&[(VR1, 0x5702), (VR2, 0x5602), (VR3, 0x5602)]),
-            GpuType::Rdna4 => None, // never tested
-        }
-    }
-
     pub fn settings(self) -> Vec<Setting> {
         Setting::ALL.iter().copied().filter(|s| s.location(self).is_some()).collect()
     }
@@ -205,6 +197,13 @@ impl Setting {
             (Ddci, LlGain) => "DDCI_LLGAIN",
             (Usr, LlGain) => "USR_LLGAIN",
         }
+    }
+
+    /// The order RGT.py applies a profile in.
+    pub fn apply_order(self) -> usize {
+        const ORDER: [&str; 14] = ["GFX_VID", "SoC_VID", "GFX_CGO", "SoC_CGO", "USR_VID", "VRAM_VID", "DDCI_VID",
+            "USR_CGO", "VRAM_CGO", "DDCI_CGO", "GFX_LLGAIN", "SoC_LLGAIN", "VRAM_LLGAIN", "DDCI_LLGAIN"];
+        ORDER.iter().position(|k| *k == self.json_key()).unwrap_or(ORDER.len())
     }
 
     pub fn from_json_key(k: &str) -> Option<Setting> {

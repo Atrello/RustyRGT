@@ -5,35 +5,37 @@ voltage offset, IGain and (RDNA4) load-line gain on RDNA3/4 cards through the
 `AMDGPU SMU 0` I2C adapter, like RGT.py 1.2.8-alpha, and reads the same
 profile and backup JSON files.
 
-**Status:** core, CLI and simulated card done (30 tests incl. GUI). Read-only probe works on a 7900 XTX on kernel
-7.3.5 with the older firmware below. No settings have been written to a real card with this tool.
+**Status:** full port of RGT.py 1.2.8-alpha (CLI and GUI). Tested on a simulated card and, for reading only, a
+7900 XTX. It has never written to a real card. `--write` in the CLI and Write in the GUI do write.
 
-## Build
-
-```bash
-cargo build --release
-```
-
-Binaries: `target/release/rgt` (the tool) and `target/release/rgt-probe`
-(a diagnostic that only ever reads).
-
-## Use
+## Build and run
 
 ```bash
-rgt --sim status                     # try everything against a simulated card
-rgt status                           # detect, show settings and telemetry
-rgt telemetry --rails core,mem --interval 500
-rgt backup                           # saves to ~/.local/share/rgt/backups/
-rgt set core vid -50                 # preview only
-rgt set core vid -50 --write         # back up, confirm, write, verify
-rgt apply ~/RGT_Profiles/STOCK.json  # preview a RGT.py profile
-rgt restore --write                  # back to the latest automatic backup
+cargo build --release --features gui
+./target/release/rgt-gui            # Detection tab: real card, or simulated
+./target/release/rgt --sim status   # simulated card
+./target/release/rgt set core vid -50           # preview
+./target/release/rgt set core vid -50 --write   # write, asks first
+./target/release/rgt apply profile.json --write
+./target/release/rgt restore --write            # last automatic backup
 ```
+
+Data: `~/.local/share/rgt` (backups, write-journal.log, logs). Settings: `~/.config/rgt/settings.json`.
+
+## Differences from RGT.py
+
+- One thread owns the bus, so polling and writes cannot interleave. Every access checks the page.
+- A profile changes only each setting's own bits. Unknown keys, or keys the card lacks, are refused.
+- Detect loads no packages. Profiles and backups are never overwritten. No automatic reboot, only a reminder.
+- Telemetry stops after three failures in a row. Logs contain only rails that were read.
+- "Full" logging is as fast as the bus allows, up to 20 Hz, and cannot reach 20 Hz with many rails.
+- Stock IGain is the first value read, as in RGT.py, and can be edited. It is only used for current correction
+  and warnings.
+- Boards are accepted by ID byte, as in RGT.py. Only the 7900 XTX has ever been read; RDNA4 is untested.
 
 ## Write safety
 
-Tested on the simulated card only. **Default builds refuse `--write` on a real card**; the `live-writes` feature
-enables it and has never been used.
+Tested on the simulated card only.
 
 - Only registers behind a setting can be written. There is no raw write, so store/restore commands are unreachable
   by number; but 0x16/0x18 mean RESTORE on page 0, which is why paging is checked.
@@ -69,16 +71,6 @@ kernel. Which of the three files matters is untested. See `../RGT-firmware-overr
 - `src/pmbus.rs`: encodings (LINEAR11, VOUT, VID, IGain, LL)
 - `src/profile.rs`: RGT.py-compatible JSON
 - `src/bin/probe.rs`: read-only diagnostic
-
-## GUI (first version)
-
-```bash
-cargo run --release --features gui --bin rgt-gui
-```
-
-Starts on the simulated card. Shows settings and telemetry and previews changes against the limits. It opens the
-bus read-only and cannot write settings. Connecting to the real card is a button; paged reads write page selects.
-Not done yet: graphs, profiles, writing, stock IGain correction. Not yet run on a real card.
 
 ## Compatible firmware (Settings tab, or `rgt firmware ...`)
 
