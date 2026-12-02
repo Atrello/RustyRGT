@@ -19,13 +19,30 @@ pub const FIELDS: [(&str, &str); 6] = [
     ("clock", "Shader clock"),
 ];
 
-/// Where the files go: the user's runtime folder (RAM, private to the user),
-/// else `fallback`.
-pub fn dir(fallback: &Path) -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(r) => PathBuf::from(r).join("rustyrgt"),
-        None => fallback.join("mangohud"),
-    }
+/// Where the files go: inside RustyRGT's data folder in the home folder.
+/// Steam runs Proton games in a container that shares the home folder but
+/// not all of /run/user, so the runtime folder is not used.
+pub fn dir(data: &Path) -> PathBuf {
+    data.join("mangohud")
+}
+
+/// The values MangoHud shows, with units, in the order of FIELDS. Board
+/// power is corrected with GPM's formula when `correct` is set and the set
+/// and stock Core IGain (`igain`) and the driver's highest limit are known.
+pub fn values(r: &crate::sensors::Reading, igain: Option<(u16, u16)>, correct: bool) -> [Option<String>; 6] {
+    let f = |v: Option<f64>, dec: usize, u: &str| v.filter(|v| v.is_finite()).map(|v| format!("{v:.dec$}{u}"));
+    let cor = match (correct, r.power_w, igain, r.cap_max_w) {
+        (true, Some(p), Some((set, stock)), Some(max)) => Some(crate::sensors::gpm_correct(p, set, stock, max)),
+        _ => None,
+    };
+    [
+        f(cor.map(|c| c.0).or(r.power_w), 0, " W"),
+        f(r.hotspot_c, 0, " °C"),
+        f(r.core_mv, 0, " mV"),
+        f(cor.map(|c| c.2), 2, ""),
+        f(r.mem_c, 0, " °C"),
+        f(r.sclk_mhz, 0, " MHz"),
+    ]
 }
 
 /// Writes one value per file. Each file is replaced in one step, so
@@ -142,5 +159,18 @@ mod tests {
         assert_eq!(run(), "-\n");
         assert_eq!(launch_option(Path::new("/h/.config/rgt/mangohud.conf")), "MANGOHUD_CONFIGFILE='/h/.config/rgt/mangohud.conf' mangohud %command%");
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn values_match_the_monitor() {
+        let r = crate::sensors::Reading { power_w: Some(203.5), hotspot_c: Some(83.4), core_mv: Some(1012.0), mem_c: Some(70.0),
+            sclk_mhz: Some(2650.0), cap_max_w: Some(402.0), ..Default::default() };
+        let v = values(&r, Some((400, 683)), true);
+        assert_eq!(v[0].as_deref(), Some("275 W"));
+        assert_eq!(v[3].as_deref(), Some("1.35"));
+        assert_eq!((v[1].as_deref(), v[2].as_deref(), v[5].as_deref()), (Some("83 °C"), Some("1012 mV"), Some("2650 MHz")));
+        assert_eq!(values(&r, Some((400, 683)), false)[0].as_deref(), Some("204 W"), "off: as reported");
+        assert_eq!(values(&r, None, true)[3], None);
+        assert_eq!(dir(Path::new("/home/t/.local/share/rgt")), Path::new("/home/t/.local/share/rgt/mangohud"));
     }
 }

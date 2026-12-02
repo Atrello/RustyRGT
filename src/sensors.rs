@@ -153,8 +153,79 @@ impl Hwmon {
     }
 }
 
-/// Made-up readings for the simulator, moving with time `t` in seconds.
+/// Paces sensor reads to the card: reads as often as the card puts out new
+/// values, no faster. During short probes it reads every MIN seconds and
+/// notes how often any value changes; between probes it reads at the median
+/// change interval, between MIN and MAX. Probes repeat, so a quiet desktop
+/// never leaves it slow once a game starts.
+#[derive(Debug, Clone)]
+pub struct Pacer {
+    last: Option<Reading>,
+    last_change: Option<f64>,
+    gaps: Vec<f64>,
+    probe_until: f64,
+    next_probe: f64,
+    period: f64,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Pacer { last: None, last_change: None, gaps: vec![], probe_until: Pacer::PROBE, next_probe: f64::INFINITY, period: Pacer::MIN }
+    }
+}
+
+impl Pacer {
+    /// Fastest read interval: 20 Hz.
+    pub const MIN: f64 = 0.05;
+    /// Slowest: 1 Hz.
+    pub const MAX: f64 = 1.0;
+    const PROBE: f64 = 2.0;
+    const EVERY: f64 = 15.0;
+
+    /// Takes the reading made at `t` seconds; returns how long to wait
+    /// before the next read.
+    pub fn observe(&mut self, t: f64, r: &Reading) -> f64 {
+        if t >= self.next_probe {
+            self.probe_until = t + Self::PROBE;
+            self.next_probe = f64::INFINITY;
+            self.last_change = None;
+            self.gaps.clear();
+        }
+        let changed = self.last.is_some_and(|l| l != *r);
+        self.last = Some(*r);
+        if t < self.probe_until {
+            if changed {
+                if let Some(lc) = self.last_change {
+                    self.gaps.push(t - lc);
+                }
+                self.last_change = Some(t);
+            }
+            return Self::MIN;
+        }
+        if self.next_probe.is_infinite() {
+            // A probe just ended.
+            if self.gaps.len() >= 3 {
+                self.gaps.sort_by(f64::total_cmp);
+                self.period = self.gaps[self.gaps.len() / 2].clamp(Self::MIN, Self::MAX);
+            } else if self.gaps.is_empty() && self.last_change.is_none() {
+                // Nothing moved at all: idle, read slowly until the next probe.
+                self.period = Self::MAX;
+            }
+            self.next_probe = t + Self::EVERY;
+        }
+        self.period
+    }
+
+    /// The read interval in use outside probes, in seconds.
+    pub fn period(&self) -> f64 {
+        self.period
+    }
+}
+
+/// Made-up readings for the simulator, moving with time `t` in seconds. Like
+/// a card, it puts out new values at a fixed rate: 10 per second.
 pub fn simulated(t: f64) -> Reading {
+    let t = (t * 10.0).floor() / 10.0;
     let load = 0.5 + 0.5 * (t * 0.35).sin() * (t * 0.11).cos();
     let hot = 62.0 + 28.0 * load;
     Reading {
@@ -275,6 +346,40 @@ mod tests {
         hwmon(&r, "0000:03:00.0", 2, &[("name", "amdgpu\n")]);
         assert!(find_in(&r, "0000:03:00.0").is_err(), "two folders is ambiguous");
         fs::remove_dir_all(r).unwrap();
+    }
+
+    #[test]
+    fn pacer_matches_the_card() {
+        // A card with new values every 0.1 s.
+        let mut p = Pacer::default();
+        let mut t = 0.0;
+        while t < 10.0 {
+            let wait = p.observe(t, &simulated(t));
+            assert!((Pacer::MIN..=Pacer::MAX).contains(&wait));
+            t += wait;
+        }
+        assert!((p.period() - 0.1).abs() < 0.02, "{}", p.period());
+        // Nothing changes: slows to 1 Hz, then probes again and speeds up.
+        let mut p = Pacer::default();
+        let still = simulated(0.0);
+        let mut t = 0.0;
+        while t < 5.0 {
+            t += p.observe(t, &still);
+        }
+        assert_eq!(p.period(), Pacer::MAX);
+        while t < 40.0 {
+            t += p.observe(t, &simulated(t));
+        }
+        assert!((p.period() - 0.1).abs() < 0.02, "{}", p.period());
+        // Faster than 20 Hz is never used.
+        let mut p = Pacer::default();
+        let mut t = 0.0;
+        let mut n = 0.0;
+        while t < 5.0 {
+            n += 1.0;
+            t += p.observe(t, &Reading { power_w: Some(n), ..Default::default() });
+        }
+        assert!((p.period() - Pacer::MIN).abs() < 1e-9, "{}", p.period());
     }
 
     /// Same numbers as GPM's pl_calc.py gives.

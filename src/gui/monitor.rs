@@ -431,10 +431,8 @@ fn num(v: Option<f64>, dec: usize) -> String {
 impl App {
     /// Tells the worker what to poll, only when that changes.
     pub(crate) fn sync_poll(&mut self) {
+        self.sync_mangohud();
         let hz = self.cfg.polling_hz();
-        if let Some(f) = &self.feed {
-            f.period_ms.store(1000 / hz as u64, std::sync::atomic::Ordering::Relaxed);
-        }
         let Some(g) = self.gpu else { return };
         let m = &self.mon;
         let full = m.logging && m.full;
@@ -461,32 +459,32 @@ impl App {
         if let Err(e) = self.mon.drv_sample(at, r, ig, self.cfg.correction_on(), rails) {
             self.log.push(Level::Error, e);
         }
-        if self.cfg.flag("mangohud_feed") {
-            let v = self.overlay_values();
-            if let Err(e) = rgt::mangohud::write(&self.mon.mh_dir, &v) {
-                self.save_cfg("mangohud_feed", json!(false));
-                self.log.push(Level::Error, format!("MangoHud feed stopped: {e}"));
-            }
-        }
     }
 
-    /// Values for MangoHud, with units, in the order of mangohud::FIELDS.
-    pub(crate) fn overlay_values(&self) -> [Option<String>; 6] {
-        let d = self.mon.drv_now;
-        let f = |v: Option<f64>, dec: usize, u: &str| v.filter(|v| v.is_finite()).map(|v| format!("{v:.dec$}{u}"));
-        [
-            f(d.and_then(|d| d.power()), 0, " W"),
-            f(d.and_then(|d| d.r.hotspot_c), 0, " °C"),
-            f(d.and_then(|d| d.r.core_mv), 0, " mV"),
-            f(d.and_then(|d| d.used), 2, ""),
-            f(d.and_then(|d| d.r.mem_c), 0, " °C"),
-            f(d.and_then(|d| d.r.sclk_mhz), 0, " MHz"),
-        ]
+    /// Keeps the sensor thread's MangoHud inputs current, and reports a
+    /// failed feed.
+    pub(crate) fn sync_mangohud(&mut self) {
+        let on = self.cfg.flag("mangohud_feed");
+        let (igain, correct) = (self.core_igain(), self.cfg.correction_on());
+        let err = {
+            let Ok(mut m) = self.mh.lock() else { return };
+            m.igain = igain;
+            m.correct = correct;
+            let err = m.error.take();
+            m.dir = (on && err.is_none()).then(|| self.mon.mh_dir.clone());
+            err
+        };
+        if let Some(e) = err {
+            self.save_cfg("mangohud_feed", json!(false));
+            self.log.push(Level::Error, format!("MangoHud mode stopped: {e}"));
+        }
     }
 
     /// Shows "-" in MangoHud, so it never keeps showing old values.
     pub(crate) fn blank_mangohud(&mut self) {
-        if self.cfg.flag("mangohud_feed") {
+        let Ok(mut m) = self.mh.lock() else { return };
+        if self.cfg.flag("mangohud_feed") || m.dir.is_some() {
+            m.dir = None;
             let _ = rgt::mangohud::write(&self.mon.mh_dir, &Default::default());
         }
     }
@@ -538,7 +536,8 @@ impl App {
         info.push(format!("Min Reportable Power: {:.1} W", sensors::MIN_POWER));
         info.push("Correction Factor: 0.00".into());
         info.push(format!("Correction: {}", if self.cfg.correction_on() { "on" } else { "off" }));
-        info.push(format!("Rate: {} Hz", self.cfg.polling_hz()));
+        info.push(format!("GPU sensor rate: matched to the card, {}", self.sensor_rate().unwrap_or_else(|| "not measured yet".into())));
+        info.push(format!("VRM rail rate: {} Hz", self.cfg.polling_hz()));
         let csv = Csv::start(self.mon.log_dir.as_ref(), &stem, &csv_columns(rails), &info)?;
         let msg = format!("Logging to {}", csv.path.display());
         self.mon.log_path = Some(csv.path.clone());
@@ -588,8 +587,20 @@ impl App {
         self.log_row(ui, p);
     }
 
+    /// The GPU sensor read rate, as matched to the card.
+    pub(crate) fn sensor_rate(&self) -> Option<String> {
+        let ms = self.feed.as_ref()?.period_ms.load(std::sync::atomic::Ordering::Relaxed);
+        (ms > 0).then(|| format!("{:.0} Hz", 1000.0 / ms as f64))
+    }
+
     fn gpu_section(&mut self, ui: &mut egui::Ui, p: Pal, window: f64) {
-        style::label(ui, "GPU");
+        ui.horizontal(|ui| {
+            style::label(ui, "GPU");
+            if let Some(r) = self.sensor_rate() {
+                ui.label(RichText::new(format!("{r}, matched to the card")).size(11.0).color(p.faint))
+                    .on_hover_text("Read as often as the card puts out new values (up to 20 Hz), measured again every 15 s");
+            }
+        });
         if let Some(e) = &self.mon.drv_error {
             style::muted(ui, format!("The driver's sensors cannot be read: {e}"));
             return;
@@ -837,10 +848,11 @@ impl App {
             let from = if user.is_some() { ", with your MangoHud.conf copied in" } else { "" };
             self.log.push(Level::Info, format!("MangoHud mode on. Config written to {}{from}.", self.mangohud_conf().display()));
         } else {
-            let _ = rgt::mangohud::write(&self.mon.mh_dir, &Default::default());
+            self.blank_mangohud();
             self.log.push(Level::Info, "MangoHud mode off.");
         }
         self.save_cfg("mangohud_feed", json!(on));
+        self.sync_mangohud();
     }
 
     /// RustyRGT's own MangoHud config, next to its settings.

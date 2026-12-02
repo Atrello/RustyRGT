@@ -44,9 +44,7 @@ fn run_checks(connected_real: bool) -> Checks {
 }
 
 fn row(ui: &mut egui::Ui, p: Pal, ok: Option<bool>, name: &str, value: &str) {
-    ui.label(RichText::new(name).color(p.muted));
-    ui.label(RichText::new(value).color(if ok == Some(false) { p.err } else { p.fg }));
-    ui.end_row();
+    style::kv(ui, name, value, if ok == Some(false) { p.err } else { p.fg });
 }
 
 impl App {
@@ -66,11 +64,19 @@ impl App {
         }
         style::heading(ui, "Card");
         ui.add_space(6.0);
-        ui.columns(2, |c| {
-            let (l, r) = c.split_at_mut(1);
-            self.connect_box(&mut l[0], p);
-            self.checks_box(&mut r[0], p);
-        });
+        // Side by side when wide enough, stacked otherwise; neither box ever
+        // grows past its share.
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |c| {
+                let (l, r) = c.split_at_mut(1);
+                self.connect_box(&mut l[0], p);
+                self.checks_box(&mut r[0], p);
+            });
+        } else {
+            self.connect_box(ui, p);
+            ui.add_space(6.0);
+            self.checks_box(ui, p);
+        }
         if let Some(g) = self.gpu {
             ui.add_space(6.0);
             style::box_frame(p).show(ui, |ui| {
@@ -122,7 +128,7 @@ impl App {
                 });
                 style::muted(ui, "Close RGT.py and other I2C tools first. They ignore this program's lock.");
             } else {
-                egui::Grid::new("conn").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.vertical(|ui| {
                     let board = match (self.gpu, self.sim) {
                         (Some(g), Some(_)) => format!("{g}, simulated"),
                         (Some(g), None) => g.to_string(),
@@ -152,7 +158,7 @@ impl App {
             style::label(ui, "System check");
             let Some(c) = &self.card_page.checks else { return };
             let mut load = false;
-            egui::Grid::new("checks").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            ui.vertical(|ui| {
                 row(ui, p, Some(c.i2c_dev), "i2c-dev", if c.i2c_dev { "Loaded" } else { "Not loaded" });
                 match &c.adapter {
                     Ok((dev, id, _)) => row(ui, p, Some(true), "SMU adapter", &format!("{dev}  {id}")),

@@ -462,10 +462,22 @@ fn mangohud_mode_writes_its_own_config_and_blanks_on_disconnect() {
     let conf = fs::read_to_string(t.a.mangohud_conf()).unwrap();
     assert!(t.a.mangohud_conf().starts_with(&t.dir), "next to RustyRGT's settings, never MangoHud's own");
     assert!(conf.contains("legacy_layout=0") && conf.matches("exec=").count() == 6, "{conf}");
-    let n = t.a.mon.drv.len();
-    t.until(|a| a.mon.drv.len() > n + 1);
-    let power = fs::read_to_string(t.a.mon.mh_dir.join("power")).unwrap();
-    assert!(power.ends_with(" W") && power != "- W", "{power}");
+    t.frame();
+    // No frames from here: the window may never be redrawn while a game
+    // covers it, so the values must keep coming from the sensor thread.
+    let p = t.a.mon.mh_dir.join("power");
+    let first = fs::metadata(&p).and_then(|m| m.modified()).ok();
+    let mut seen = vec![];
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(100));
+        if let Ok(v) = fs::read_to_string(&p) {
+            if !seen.contains(&v) {
+                seen.push(v);
+            }
+        }
+    }
+    assert!(fs::metadata(&p).and_then(|m| m.modified()).ok() > first, "rewritten without any frame");
+    assert!(seen.iter().filter(|v| v.ends_with(" W")).count() >= 2, "values change without frames: {seen:?}");
     t.a.disconnect();
     assert_eq!(fs::read_to_string(t.a.mon.mh_dir.join("power")).unwrap(), "-");
     t.a.set_mangohud(false);

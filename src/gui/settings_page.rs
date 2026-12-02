@@ -130,13 +130,20 @@ impl App {
         let p = style::pal(ui);
         style::heading(ui, "Settings");
         ui.add_space(6.0);
-        ui.columns(2, |c| {
-            let (l, r) = c.split_at_mut(1);
-            self.general_box(&mut l[0], p);
-            self.firmware_box(&mut l[0], p);
-            self.correction_box(&mut r[0], p);
-            self.about_box(&mut r[0], p);
-        });
+        if ui.available_width() >= 820.0 {
+            ui.columns(2, |c| {
+                let (l, r) = c.split_at_mut(1);
+                self.general_box(&mut l[0], p);
+                self.firmware_box(&mut l[0], p);
+                self.correction_box(&mut r[0], p);
+                self.about_box(&mut r[0], p);
+            });
+        } else {
+            self.general_box(ui, p);
+            self.correction_box(ui, p);
+            self.firmware_box(ui, p);
+            self.about_box(ui, p);
+        }
     }
 
     fn general_box(&mut self, ui: &mut egui::Ui, p: Pal) {
@@ -163,7 +170,7 @@ impl App {
                 }
             });
             let hz = self.cfg.polling_hz();
-            field(ui, "Monitor rate", |ui| {
+            field(ui, "VRM rail rate", |ui| {
                 let mut h = hz;
                 egui::ComboBox::from_id_salt("hz").width(90.0).selected_text(format!("{h} Hz")).show_ui(ui, |ui| {
                     for v in 1..=5 {

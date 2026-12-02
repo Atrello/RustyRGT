@@ -208,3 +208,19 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, cur: T, opts: &[(T, &st
     });
     out
 }
+
+/// Width of the name column in key/value rows.
+pub const KEY_W: f32 = 110.0;
+
+/// One "name  value" row that never grows wider than the space it has: the
+/// value wraps onto more lines instead.
+pub fn kv(ui: &mut egui::Ui, name: &str, value: &str, color: Color32) {
+    let p = pal(ui);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(KEY_W, 18.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.set_width(KEY_W);
+            ui.add(egui::Label::new(RichText::new(name).color(p.muted)).truncate());
+        });
+        ui.add(egui::Label::new(RichText::new(value).color(color)).wrap());
+    });
+}

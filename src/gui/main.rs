@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,12 +92,26 @@ struct Conn {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+/// What the sensor thread needs to feed MangoHud by itself, so in-game
+/// values keep coming while the window is hidden behind a game (a hidden
+/// window may not be redrawn at all). The window keeps it up to date.
+#[derive(Default)]
+struct MhShare {
+    /// Set and stock Core IGain, read from the card.
+    igain: Option<(u16, u16)>,
+    correct: bool,
+    /// The feed folder while MangoHud mode is on.
+    dir: Option<PathBuf>,
+    /// A write failure, for the window to report; the feed is then off.
+    error: Option<String>,
+}
+
 /// The driver's sensors, read on their own thread so a slow sysfs read
 /// never holds up the window.
 struct Feed {
     rx: Receiver<(Instant, Reading)>,
     stop: Arc<AtomicBool>,
-    /// Time between readings, in ms; follows the monitor rate setting.
+    /// Time between readings in ms, as matched to the card (for display).
     period_ms: Arc<AtomicU64>,
 }
 
@@ -126,6 +140,7 @@ struct App {
     reboot_hint: bool,
     log: Activity,
     feed: Option<Feed>,
+    mh: Arc<Mutex<MhShare>>,
     mon: monitor::Mon,
     prof: profiles::Prof,
     card_page: card::CardPage,
@@ -161,6 +176,17 @@ fn parse_draft(text: &str) -> Result<i64, String> {
     gpu::parse_value(text.trim())
 }
 
+/// Writes one reading for MangoHud, if MangoHud mode is on. The lock is
+/// held while writing, so switching the mode off never races a late write.
+fn feed_mangohud(mh: &Mutex<MhShare>, r: &Reading) {
+    let Ok(mut m) = mh.lock() else { return };
+    let Some(d) = m.dir.clone() else { return };
+    if let Err(e) = rgt::mangohud::write(&d, &rgt::mangohud::values(r, m.igain, m.correct)) {
+        m.dir = None;
+        m.error = Some(e);
+    }
+}
+
 /// Opens a folder or file in the desktop's file manager without waiting.
 fn open_path(p: &Path) {
     let p = p.to_path_buf();
@@ -172,15 +198,21 @@ fn open_path(p: &Path) {
 impl App {
     fn new(cfg: Settings, data: PathBuf) -> Self {
         let mon = monitor::Mon::new(&cfg, &data);
-        App {
+        let mut app = App {
             cfg, data, page: Page::Card, conn: None, sim: None, card: String::new(), pci_slot: None, gpu: None,
             live: Snapshot::new(), drafts: BTreeMap::new(), pending: None, queue: VecDeque::new(), reboot_hint: false,
-            log: Activity::default(), feed: None, mon, prof: profiles::Prof::default(),
+            log: Activity::default(), feed: None, mh: Arc::default(), mon, prof: profiles::Prof::default(),
             card_page: card::CardPage::default(), set_page: settings_page::SetPage::default(), applied_look: None,
             title: String::new(), startup_sim: None, sim_stock: BTreeMap::new(),
             #[cfg(test)]
             test_bus: None,
+        };
+        // RustyRGT's own MangoHud config is rewritten at start, so it always
+        // points at this version's feed folder.
+        if app.cfg.flag("mangohud_feed") {
+            app.set_mangohud(true);
         }
+        app
     }
 
     fn busy(&self) -> bool {
@@ -294,22 +326,32 @@ impl App {
         };
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let period_ms = Arc::new(AtomicU64::new(1000 / self.cfg.polling_hz() as u64));
-        let (st, pm) = (stop.clone(), period_ms.clone());
+        let period_ms = Arc::new(AtomicU64::new(0));
+        let (st, pm, mh) = (stop.clone(), period_ms.clone(), self.mh.clone());
         thread::spawn(move || {
             let t0 = Instant::now();
+            let mut pacer = sensors::Pacer::default();
             while !st.load(Ordering::Relaxed) {
                 let at = Instant::now();
                 let r = match &hw {
                     Some(h) => h.read(),
                     None => sensors::simulated(t0.elapsed().as_secs_f64()),
                 };
+                feed_mangohud(&mh, &r);
                 if tx.send((at, r)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
-                while !st.load(Ordering::Relaxed) && at.elapsed() < Duration::from_millis(pm.load(Ordering::Relaxed)) {
-                    thread::sleep(Duration::from_millis(20));
+                let wait = Duration::from_secs_f64(pacer.observe(at.duration_since(t0).as_secs_f64(), &r));
+                pm.store((pacer.period() * 1000.0).round() as u64, Ordering::Relaxed);
+                while !st.load(Ordering::Relaxed) && at.elapsed() < wait {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // Stopped: show "-" in game rather than the last values.
+            if let Ok(m) = mh.lock() {
+                if let Some(d) = &m.dir {
+                    let _ = rgt::mangohud::write(d, &Default::default());
                 }
             }
         });
@@ -758,6 +800,10 @@ fn main() -> eframe::Result {
         std::process::exit(2)
     });
     let opts = eframe::NativeOptions {
+        // With vsync, a window hidden behind a fullscreen game on Wayland can
+        // block in buffer swap until shown again, and KDE then reports it as
+        // not responding. Repaints are paced by the app anyway.
+        vsync: false,
         viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([760.0, 520.0]).with_title("RustyRGT").with_app_id("rustyrgt"),
         ..Default::default()
     };

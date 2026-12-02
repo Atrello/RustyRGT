@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0-alpha.2 (2026-12-02)
+
+Fixes from the first test on a real card.
+
+- KDE no longer reports the window as not responding while a game covers it (vsync off; the window was
+  blocking in buffer swap while hidden).
+- MangoHud mode kept showing "-": values are now written by the sensor thread, so they keep coming while the
+  window is hidden, and the files live in the data folder in your home folder, which Steam's Proton container
+  can read (it does not see all of /run/user). RustyRGT rewrites its MangoHud config at start, so
+  nothing needs redoing.
+- GPU sensors are read as often as the card puts out new values (measured, up to 20 Hz, checked again every
+  15 s) instead of at the VRM rail rate. The setting is now called "VRM rail rate" and only affects I2C reads.
+- Card and Settings pages stack their boxes in narrow windows and wrap long values instead of overflowing.
+
 ## 0.2.0-alpha.1 (2026-12-02): major version change
 
 This is a big change from 0.1. Most of the GUI is new, and power correction works differently. Read this
