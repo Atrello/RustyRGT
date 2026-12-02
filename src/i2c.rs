@@ -1,0 +1,351 @@
+//! Raw SMBus access.
+//!
+//! `Bus` is the only thing that touches hardware. Everything above it goes
+//! through `vr::Vr`, which adds paging, verification and the write policy.
+//! `LinuxBus` talks to /dev/i2c-N through the i2c-dev ioctls. `SimBus` is an
+//! in-memory model of the PMBus controllers so the logic above can be tested
+//! without a GPU.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
+
+/// An SMBus error, keeping the raw errno so callers can tell the SMU
+/// rejecting a transfer (EIO) from a busy SMU, a missing device and so on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusError {
+    pub errno: i32,
+    pub context: String,
+}
+
+impl BusError {
+    pub fn new(errno: i32, context: impl Into<String>) -> Self {
+        Self { errno, context: context.into() }
+    }
+
+    /// Transient errors worth one careful retry on a *read*.
+    pub fn is_transient(&self) -> bool {
+        matches!(self.errno, EIO | EREMOTEIO | EBUSY | EAGAIN | ETIME)
+    }
+}
+
+impl fmt::Display for BusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: errno {} ({})", self.context, self.errno, errno_name(self.errno))
+    }
+}
+
+impl std::error::Error for BusError {}
+
+pub const EPERM: i32 = 1;
+pub const EIO: i32 = 5;
+pub const ENXIO: i32 = 6;
+pub const EAGAIN: i32 = 11;
+pub const EACCES: i32 = 13;
+pub const EBUSY: i32 = 16;
+pub const EINVAL: i32 = 22;
+pub const ETIME: i32 = 62;
+pub const EOPNOTSUPP: i32 = 95;
+pub const ETIMEDOUT: i32 = 110;
+pub const EREMOTEIO: i32 = 121;
+
+pub fn errno_name(e: i32) -> &'static str {
+    match e {
+        EPERM => "EPERM, not permitted",
+        EIO => "EIO, SMU firmware reported the transfer failed",
+        ENXIO => "ENXIO, no ACK from device",
+        EAGAIN => "EAGAIN",
+        EACCES => "EACCES, access denied",
+        EBUSY => "EBUSY, SMU busy or power management disabled",
+        EINVAL => "EINVAL, driver refused the request",
+        ETIME => "ETIME, SMU did not answer in time",
+        EOPNOTSUPP => "EOPNOTSUPP, not supported by the adapter",
+        ETIMEDOUT => "ETIMEDOUT",
+        EREMOTEIO => "EREMOTEIO, SMU hung or gave an unexpected answer",
+        _ => "unknown",
+    }
+}
+
+/// Minimal SMBus surface RGT needs. Byte and word data transfers only.
+pub trait Bus {
+    fn read_byte_data(&mut self, addr: u16, cmd: u8) -> Result<u8, BusError>;
+    fn read_word_data(&mut self, addr: u16, cmd: u8) -> Result<u16, BusError>;
+    fn write_byte_data(&mut self, addr: u16, cmd: u8, value: u8) -> Result<(), BusError>;
+    fn write_word_data(&mut self, addr: u16, cmd: u8, value: u16) -> Result<(), BusError>;
+}
+
+// ---------------------------------------------------------------------------
+// Linux i2c-dev
+// ---------------------------------------------------------------------------
+
+const I2C_SLAVE: u64 = 0x0703;
+const I2C_FUNCS: u64 = 0x0705;
+const I2C_SMBUS: u64 = 0x0720;
+const I2C_SMBUS_READ: u8 = 1;
+const I2C_SMBUS_WRITE: u8 = 0;
+const I2C_SMBUS_BYTE_DATA: u32 = 2;
+const I2C_SMBUS_WORD_DATA: u32 = 3;
+
+#[repr(C)]
+union SmbusData {
+    byte: u8,
+    word: u16,
+    block: [u8; 34],
+}
+
+#[repr(C)]
+struct SmbusIoctlData {
+    read_write: u8,
+    command: u8,
+    size: u32,
+    data: *mut SmbusData,
+}
+
+extern "C" {
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+fn last_errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+}
+
+/// Information about an I2C adapter found in sysfs.
+#[derive(Debug, Clone)]
+pub struct Adapter {
+    pub number: u32,
+    pub name: String,
+    /// sysfs path of the PCI device the adapter belongs to, if any.
+    pub pci_path: Option<PathBuf>,
+}
+
+impl Adapter {
+    pub fn pci_slot(&self) -> Option<String> {
+        self.pci_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned())
+    }
+}
+
+/// List I2C adapters through /sys/class/i2c-dev (needs the i2c-dev module).
+pub fn list_adapters() -> io::Result<Vec<Adapter>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir("/sys/class/i2c-dev")? {
+        let entry = entry?;
+        let dev = entry.file_name().to_string_lossy().into_owned();
+        let Some(number) = dev.strip_prefix("i2c-").and_then(|n| n.parse().ok()) else { continue };
+        let name = fs::read_to_string(entry.path().join("name")).unwrap_or_default().trim().to_string();
+        // .../0000:03:00.0/i2c-1 -> parent is the PCI device
+        let pci_path = fs::canonicalize(entry.path().join("device"))
+            .ok()
+            .and_then(|p| p.parent().map(|q| q.to_path_buf()))
+            .filter(|p| p.join("vendor").exists());
+        out.push(Adapter { number, name, pci_path });
+    }
+    out.sort_by_key(|a| a.number);
+    Ok(out)
+}
+
+/// The SMU-proxied adapter RGT uses. Matches the exact name, never a
+/// substring, so a display (DM) or aux bus can't be picked by accident.
+pub fn find_smu_adapter(index: u8) -> io::Result<Option<Adapter>> {
+    let want = format!("AMDGPU SMU {index}");
+    Ok(list_adapters()?.into_iter().find(|a| a.name == want))
+}
+
+pub struct LinuxBus {
+    file: File,
+    number: u32,
+    current_addr: Option<u16>,
+}
+
+impl LinuxBus {
+    pub fn open(number: u32) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(format!("/dev/i2c-{number}"))?;
+        Ok(Self { file, number, current_addr: None })
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    pub fn functionality(&self) -> Option<u64> {
+        let mut funcs: u64 = 0;
+        // SAFETY: I2C_FUNCS writes one unsigned long into the pointer.
+        let r = unsafe { ioctl(self.file.as_raw_fd(), I2C_FUNCS, &mut funcs as *mut u64) };
+        (r >= 0).then_some(funcs)
+    }
+
+    fn select(&mut self, addr: u16) -> Result<(), BusError> {
+        if self.current_addr == Some(addr) {
+            return Ok(());
+        }
+        if addr > 0x7F {
+            return Err(BusError::new(EINVAL, format!("address 0x{addr:X} out of 7-bit range")));
+        }
+        // SAFETY: I2C_SLAVE takes the address by value.
+        let r = unsafe { ioctl(self.file.as_raw_fd(), I2C_SLAVE, addr as u64) };
+        if r < 0 {
+            return Err(BusError::new(last_errno(), format!("select 0x{addr:02X}")));
+        }
+        self.current_addr = Some(addr);
+        Ok(())
+    }
+
+    fn xfer(&mut self, addr: u16, rw: u8, cmd: u8, size: u32, data: &mut SmbusData) -> Result<(), BusError> {
+        self.select(addr)?;
+        let mut args = SmbusIoctlData { read_write: rw, command: cmd, size, data };
+        // SAFETY: args points at valid, live memory for the duration of the call.
+        let r = unsafe { ioctl(self.file.as_raw_fd(), I2C_SMBUS, &mut args as *mut SmbusIoctlData) };
+        if r < 0 {
+            let dir = if rw == I2C_SMBUS_READ { "read" } else { "write" };
+            return Err(BusError::new(last_errno(), format!("{dir} 0x{addr:02X} reg 0x{cmd:02X}")));
+        }
+        Ok(())
+    }
+}
+
+impl Bus for LinuxBus {
+    fn read_byte_data(&mut self, addr: u16, cmd: u8) -> Result<u8, BusError> {
+        let mut d = SmbusData { block: [0; 34] };
+        self.xfer(addr, I2C_SMBUS_READ, cmd, I2C_SMBUS_BYTE_DATA, &mut d)?;
+        // SAFETY: the kernel filled the byte member.
+        Ok(unsafe { d.byte })
+    }
+
+    fn read_word_data(&mut self, addr: u16, cmd: u8) -> Result<u16, BusError> {
+        let mut d = SmbusData { block: [0; 34] };
+        self.xfer(addr, I2C_SMBUS_READ, cmd, I2C_SMBUS_WORD_DATA, &mut d)?;
+        // SAFETY: the kernel filled the word member.
+        Ok(unsafe { d.word })
+    }
+
+    fn write_byte_data(&mut self, addr: u16, cmd: u8, value: u8) -> Result<(), BusError> {
+        let mut d = SmbusData { byte: value };
+        self.xfer(addr, I2C_SMBUS_WRITE, cmd, I2C_SMBUS_BYTE_DATA, &mut d)
+    }
+
+    fn write_word_data(&mut self, addr: u16, cmd: u8, value: u16) -> Result<(), BusError> {
+        let mut d = SmbusData { word: value };
+        self.xfer(addr, I2C_SMBUS_WRITE, cmd, I2C_SMBUS_WORD_DATA, &mut d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulated bus for tests and offline development
+// ---------------------------------------------------------------------------
+
+/// A model of PMBus controllers with a PAGE register (0x00).
+/// Paged registers are keyed by (addr, page, reg).
+#[derive(Debug, Default, Clone)]
+pub struct SimBus {
+    pub regs: HashMap<(u16, u8, u8), u16>,
+    pub page: HashMap<u16, u8>,
+    pub present: Vec<u16>,
+    /// Log of every write the code above issued: (addr, reg, value).
+    pub writes: Vec<(u16, u8, u16)>,
+    /// Make the next N transfers fail with this errno.
+    pub fail_next: Option<(usize, i32)>,
+    /// Registers that silently ignore writes (to test verification).
+    pub stuck: Vec<(u16, u8, u8)>,
+    /// Fail every write to this (addr, page, reg) with EIO.
+    pub reject_writes: Vec<(u16, u8, u8)>,
+}
+
+impl SimBus {
+    /// A stock RDNA3 card (Navi31 reference layout) with plausible values.
+    pub fn rdna3() -> Self {
+        let mut s = SimBus { present: vec![0x22, 0x24, 0x26], ..Default::default() };
+        let ids = [(0x22, 0x0057u16), (0x24, 0x0056), (0x26, 0x0056)];
+        for (addr, id) in ids {
+            for page in 0..3u8 {
+                s.regs.insert((addr, page, 0x9A), id);
+                s.regs.insert((addr, page, 0x23), 0x0000); // VID offset 0
+                s.regs.insert((addr, page, 0x8B), 0x00B2); // ~695 mV
+                s.regs.insert((addr, page, 0x8C), 0x0001);
+                s.regs.insert((addr, page, 0x5E), 1 << 11); // direct VOUT
+            }
+        }
+        s.regs.insert((0x22, 2, 0x08), 0x22AB);
+        s.regs.insert((0x24, 2, 0x08), 0x4201);
+        s.regs.insert((0x24, 2, 0x18), 0x629C);
+        s.regs.insert((0x26, 2, 0x08), 0x629C);
+        s.regs.insert((0x26, 2, 0x18), 0x629C);
+        s
+    }
+
+    /// A stock RDNA4 card (MP2868A controllers at 0x22/0x24).
+    pub fn rdna4() -> Self {
+        let mut s = SimBus { present: vec![0x22, 0x24], ..Default::default() };
+        for addr in [0x22u16, 0x24] {
+            for page in 0..3u8 {
+                s.regs.insert((addr, page, 0x9A), 0x0068);
+                s.regs.insert((addr, page, 0x23), 0);
+                s.regs.insert((addr, page, 0x8B), 0x00B2);
+                s.regs.insert((addr, page, 0x8C), 0x0001);
+                s.regs.insert((addr, page, 0x5E), 1 << 11);
+            }
+            s.regs.insert((addr, 2, 0x08), 0x2200);
+            s.regs.insert((addr, 2, 0x18), 0x2200);
+            s.regs.insert((addr, 2, 0x06), 0x0040);
+            s.regs.insert((addr, 2, 0x16), 0x0040);
+        }
+        s
+    }
+
+    fn check(&mut self, addr: u16) -> Result<(), BusError> {
+        if let Some((n, errno)) = self.fail_next {
+            if n > 0 {
+                self.fail_next = if n > 1 { Some((n - 1, errno)) } else { None };
+                return Err(BusError::new(errno, "simulated failure"));
+            }
+        }
+        if !self.present.contains(&addr) {
+            return Err(BusError::new(ENXIO, format!("no device at 0x{addr:02X}")));
+        }
+        Ok(())
+    }
+
+    fn cur_page(&self, addr: u16) -> u8 {
+        *self.page.get(&addr).unwrap_or(&0)
+    }
+}
+
+impl Bus for SimBus {
+    fn read_byte_data(&mut self, addr: u16, cmd: u8) -> Result<u8, BusError> {
+        self.check(addr)?;
+        if cmd == 0x00 {
+            return Ok(self.cur_page(addr));
+        }
+        let p = self.cur_page(addr);
+        Ok(*self.regs.get(&(addr, p, cmd)).unwrap_or(&0) as u8)
+    }
+
+    fn read_word_data(&mut self, addr: u16, cmd: u8) -> Result<u16, BusError> {
+        self.check(addr)?;
+        let p = self.cur_page(addr);
+        Ok(*self.regs.get(&(addr, p, cmd)).unwrap_or(&0))
+    }
+
+    fn write_byte_data(&mut self, addr: u16, cmd: u8, value: u8) -> Result<(), BusError> {
+        self.check(addr)?;
+        self.writes.push((addr, cmd, value as u16));
+        if cmd == 0x00 {
+            self.page.insert(addr, value);
+        }
+        Ok(())
+    }
+
+    fn write_word_data(&mut self, addr: u16, cmd: u8, value: u16) -> Result<(), BusError> {
+        self.check(addr)?;
+        let p = self.cur_page(addr);
+        if self.reject_writes.contains(&(addr, p, cmd)) {
+            return Err(BusError::new(EIO, "simulated write rejection"));
+        }
+        self.writes.push((addr, cmd, value));
+        if !self.stuck.contains(&(addr, p, cmd)) {
+            self.regs.insert((addr, p, cmd), value);
+        }
+        Ok(())
+    }
+}

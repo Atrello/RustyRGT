@@ -1,0 +1,14 @@
+//! RGT (RDNA GPU Tuner), Rust port.
+//!
+//! Layers, bottom up:
+//! * [`i2c`]: raw SMBus through /dev/i2c-N, plus a simulated bus.
+//! * [`vr`]: paged access with the write policy, verification and journal.
+//! * [`tuner`]: board detection, snapshots, telemetry, transactional apply.
+//! * [`gpu`], [`pmbus`], [`profile`]: register maps, encodings, JSON files.
+
+pub mod gpu;
+pub mod i2c;
+pub mod pmbus;
+pub mod profile;
+pub mod tuner;
+pub mod vr;
