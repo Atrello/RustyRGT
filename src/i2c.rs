@@ -122,6 +122,7 @@ struct SmbusIoctlData {
 
 extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn flock(fd: i32, op: i32) -> i32;
 }
 
 fn last_errno() -> i32 {
@@ -162,11 +163,36 @@ pub fn list_adapters() -> io::Result<Vec<Adapter>> {
     Ok(out)
 }
 
-/// The SMU-proxied adapter RGT uses. Matches the exact name, never a
-/// substring, so a display (DM) or aux bus can't be picked by accident.
-pub fn find_smu_adapter(index: u8) -> io::Result<Option<Adapter>> {
-    let want = format!("AMDGPU SMU {index}");
-    Ok(list_adapters()?.into_iter().find(|a| a.name == want))
+/// The GPU's SMU adapter. The name must match exactly, even when `number` is
+/// given, and several matches need an explicit number.
+pub fn smu_adapter(number: Option<u32>) -> Result<Adapter, String> {
+    let all = list_adapters().map_err(|e| format!("cannot list I2C adapters: {e}"))?;
+    let mut hits: Vec<Adapter> = all
+        .into_iter()
+        .filter(|a| a.name == "AMDGPU SMU 0" && number.is_none_or(|n| n == a.number))
+        .collect();
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err("no matching 'AMDGPU SMU 0' adapter (is i2c-dev loaded?)".into()),
+        _ => Err("several GPUs have an SMU adapter; choose one with --bus".into()),
+    }
+}
+
+impl Adapter {
+    fn pci(&self, f: &str) -> String {
+        self.pci_path.as_ref().and_then(|p| fs::read_to_string(p.join(f)).ok()).unwrap_or_default().trim().to_string()
+    }
+
+    /// The one GPU model writes may ever be tried on.
+    pub fn is_tested_gpu(&self) -> bool {
+        (self.pci("vendor"), self.pci("device"), self.pci("revision")) == ("0x1002".into(), "0x744c".into(), "0xc8".into())
+    }
+
+    /// Stable per-card ID, for the stock file name.
+    pub fn card_id(&self) -> Option<String> {
+        let id = self.pci("unique_id");
+        (!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
+    }
 }
 
 pub struct LinuxBus {
@@ -178,7 +204,33 @@ pub struct LinuxBus {
 impl LinuxBus {
     pub fn open(number: u32) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(format!("/dev/i2c-{number}"))?;
+        // Lock the device node itself: no lock-file permissions to get wrong,
+        // and root and user sessions share it. Held until the file is closed.
+        // SAFETY: flock on a valid fd. LOCK_EX | LOCK_NB.
+        if unsafe { flock(file.as_raw_fd(), 2 | 4) } < 0 {
+            return Err(io::Error::other("another RGT program is using this bus"));
+        }
         Ok(Self { file, number, current_addr: None })
+    }
+
+    /// Other processes with this bus open, as far as we may see. Programs
+    /// like RGT.py do not honour the lock, so writes also check this.
+    pub fn other_users(&self) -> Vec<String> {
+        let me = std::process::id().to_string();
+        let dev = format!("/dev/i2c-{}", self.number);
+        let mut out = Vec::new();
+        for p in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let pid = p.file_name().to_string_lossy().into_owned();
+            if pid == me || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let open = fs::read_dir(p.path().join("fd")).into_iter().flatten().flatten()
+                .any(|f| fs::read_link(f.path()).is_ok_and(|l| l.to_string_lossy() == dev));
+            if open {
+                out.push(pid);
+            }
+        }
+        out
     }
 
     pub fn number(&self) -> u32 {
@@ -262,8 +314,27 @@ pub struct SimBus {
     pub writes: Vec<(u16, u8, u16)>,
     /// Make the next N transfers fail with this errno.
     pub fail_next: Option<(usize, i32)>,
+    /// Let N transfers pass, then fail exactly one.
+    pub fail_after: Option<(u32, i32)>,
     /// Registers that silently ignore writes (to test verification).
     pub stuck: Vec<(u16, u8, u8)>,
+    /// PAGE writes are acknowledged but ignored, except to 0.
+    pub stuck_page: bool,
+    /// After the Nth page select (counted down), PAGE jumps back to 0 after
+    /// this many more transfers: another program on the bus.
+    pub race: Option<u32>,
+    /// All word reads except the ID return 0xFFFF.
+    pub all_ones: bool,
+    /// Consecutive word reads of the same register differ.
+    pub noisy: bool,
+    /// Every read fails after the first data write.
+    pub die_after_write: bool,
+    /// Data writes store this instead of what was sent, this many times.
+    pub corrupt: Option<(u32, u16)>,
+    /// Request a stop (like Ctrl-C) right after the Nth data write.
+    pub stop_after: Option<usize>,
+    pub data_writes: usize,
+    flip: bool,
     /// Fail every write to this (addr, page, reg) with EIO.
     pub reject_writes: Vec<(u16, u8, u8)>,
 }
@@ -272,7 +343,7 @@ impl SimBus {
     /// A stock RDNA3 card (Navi31 reference layout) with plausible values.
     pub fn rdna3() -> Self {
         let mut s = SimBus { present: vec![0x22, 0x24, 0x26], ..Default::default() };
-        let ids = [(0x22, 0x0057u16), (0x24, 0x0056), (0x26, 0x0056)];
+        let ids = [(0x22, 0x5702u16), (0x24, 0x5602), (0x26, 0x5602)];
         for (addr, id) in ids {
             for page in 0..3u8 {
                 s.regs.insert((addr, page, 0x9A), id);
@@ -316,6 +387,20 @@ impl SimBus {
                 return Err(BusError::new(errno, "simulated failure"));
             }
         }
+        if let Some((n, errno)) = self.fail_after {
+            self.fail_after = if n == 0 { None } else { Some((n - 1, errno)) };
+            if n == 0 {
+                return Err(BusError::new(errno, "simulated failure"));
+            }
+        }
+        if let Some(n) = self.race {
+            if n == 0 {
+                self.page.insert(addr, 0);
+                self.race = None;
+            } else if self.cur_page(addr) != 0 {
+                self.race = Some(n - 1);
+            }
+        }
         if !self.present.contains(&addr) {
             return Err(BusError::new(ENXIO, format!("no device at 0x{addr:02X}")));
         }
@@ -330,6 +415,9 @@ impl SimBus {
 impl Bus for SimBus {
     fn read_byte_data(&mut self, addr: u16, cmd: u8) -> Result<u8, BusError> {
         self.check(addr)?;
+        if self.die_after_write && self.data_writes > 0 {
+            return Err(BusError::new(EIO, "simulated dead read"));
+        }
         if cmd == 0x00 {
             return Ok(self.cur_page(addr));
         }
@@ -339,14 +427,22 @@ impl Bus for SimBus {
 
     fn read_word_data(&mut self, addr: u16, cmd: u8) -> Result<u16, BusError> {
         self.check(addr)?;
+        if self.die_after_write && self.data_writes > 0 {
+            return Err(BusError::new(EIO, "simulated dead read"));
+        }
+        if self.all_ones && cmd != 0x9A {
+            return Ok(0xFFFF);
+        }
         let p = self.cur_page(addr);
-        Ok(*self.regs.get(&(addr, p, cmd)).unwrap_or(&0))
+        let v = *self.regs.get(&(addr, p, cmd)).unwrap_or(&0);
+        self.flip = !self.flip;
+        Ok(if self.noisy && self.flip && cmd != 0x9A { v ^ 1 } else { v })
     }
 
     fn write_byte_data(&mut self, addr: u16, cmd: u8, value: u8) -> Result<(), BusError> {
         self.check(addr)?;
         self.writes.push((addr, cmd, value as u16));
-        if cmd == 0x00 {
+        if cmd == 0x00 && (value == 0 || !self.stuck_page) {
             self.page.insert(addr, value);
         }
         Ok(())
@@ -359,6 +455,17 @@ impl Bus for SimBus {
             return Err(BusError::new(EIO, "simulated write rejection"));
         }
         self.writes.push((addr, cmd, value));
+        self.data_writes += 1;
+        if self.stop_after == Some(self.data_writes) {
+            crate::stop::set_for_test(true);
+        }
+        let mut value = value;
+        if let Some((n, v)) = self.corrupt {
+            if n > 0 {
+                self.corrupt = Some((n - 1, v));
+                value = v;
+            }
+        }
         if !self.stuck.contains(&(addr, p, cmd)) {
             self.regs.insert((addr, p, cmd), value);
         }

@@ -43,6 +43,14 @@ impl GpuType {
         }
     }
 
+    /// Exact ID words seen on the one tested card. Live writes need these.
+    pub fn exact_ids(self) -> Option<&'static [(u16, u16)]> {
+        match self {
+            GpuType::Rdna3 => Some(&[(VR1, 0x5702), (VR2, 0x5602), (VR3, 0x5602)]),
+            GpuType::Rdna4 => None, // never tested
+        }
+    }
+
     pub fn settings(self) -> Vec<Setting> {
         Setting::ALL.iter().copied().filter(|s| s.location(self).is_some()).collect()
     }
@@ -263,70 +271,69 @@ impl Setting {
     }
 }
 
-/// Hard limits. A value outside them is refused, never clamped.
+/// Hard limits. A value outside them is refused, never clamped. Tighter than
+/// RGT.py: at most +50 mV, and gains within 10% of this card's stock value.
 pub fn vid_limits(rail: Rail) -> (i32, i32) {
     match rail {
-        Rail::Gfx => (-80, 400),
-        Rail::Mem => (-150, 145),
-        Rail::Soc | Rail::Ddci | Rail::Usr => (-100, 100),
+        Rail::Gfx => (-80, 50),
+        Rail::Mem => (-150, 50),
+        Rail::Soc | Rail::Ddci | Rail::Usr => (-100, 50),
     }
 }
 
-pub const IGAIN_MIN: u16 = 1;
-pub const IGAIN_MAX: u16 = 2047;
-pub const LL_MIN: u16 = 0;
-pub const LL_MAX: u16 = 255;
+pub const GAIN_WINDOW_PERCENT: u32 = 10;
+
+/// Allowed window for a gain field, from the stock field.
+pub fn gain_window(kind: Kind, stock: u16) -> (u16, u16) {
+    let max = if kind == Kind::IGain { pmbus::IGAIN_MASK } else { pmbus::LL_MASK } as u32;
+    let (st, d) = (stock as u32, stock as u32 * GAIN_WINDOW_PERCENT / 100);
+    ((st - d).max(1) as u16, (st + d).min(max) as u16)
+}
 
 /// A value that is legal but deserves an explicit confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caution(pub String);
 
-/// Validate a user value (mV for VID, raw field for gains) and return the
-/// register field plus any cautions the user must accept.
-pub fn validate(setting: Setting, value: i64) -> Result<(u16, Vec<Caution>), String> {
+/// Validate a user value (mV for VID, raw field for gains). `stock` is the
+/// stock *field*; gains cannot be validated without it.
+pub fn validate(setting: Setting, value: i64, stock: Option<u16>) -> Result<(u16, Vec<Caution>), String> {
     let mut cautions = Vec::new();
-    match setting.kind() {
+    let mut warn = |t: &str| cautions.push(Caution(format!("{}: {t}", setting.label())));
+    let field = match setting.kind() {
         Kind::Vid => {
             let (lo, hi) = vid_limits(setting.rail);
-            if value < lo as i64 || value > hi as i64 {
-                return Err(format!("{}: {value} mV is outside {lo}..{hi} mV", setting.label()));
-            }
-            if value % 5 != 0 {
-                return Err(format!("{}: {value} mV is not a multiple of 5 mV", setting.label()));
+            if value < lo as i64 || value > hi as i64 || value % 5 != 0 {
+                return Err(format!("{}: {value} mV must be {lo}..{hi} in 5 mV steps", setting.label()));
             }
             if value > 0 {
-                cautions.push(Caution(format!(
-                    "{} raises voltage by {value} mV. Make sure cooling is adequate.",
-                    setting.label()
-                )));
+                warn("raises voltage");
             }
-            Ok((pmbus::vid_mv_to_field(value as i32), cautions))
+            pmbus::vid_mv_to_field(value as i32)
         }
-        Kind::IGain => {
-            if value < IGAIN_MIN as i64 || value > IGAIN_MAX as i64 {
-                return Err(format!("{}: {value} is outside {IGAIN_MIN}..{IGAIN_MAX}", setting.label()));
+        kind => {
+            let st = stock.ok_or_else(|| format!("{}: no stock value saved for this card", setting.label()))?;
+            let (lo, hi) = gain_window(kind, st);
+            if value < lo as i64 || value > hi as i64 {
+                return Err(format!("{}: {value} must be {lo}..{hi} (stock {st} +/-{GAIN_WINDOW_PERCENT}%)", setting.label()));
             }
-            Ok((value as u16, cautions))
+            if value < st as i64 {
+                warn("below stock, so the card may under-report current");
+            } else if value > st as i64 {
+                warn("above stock");
+            }
+            value as u16
         }
-        Kind::LlGain => {
-            if value < LL_MIN as i64 || value > LL_MAX as i64 {
-                return Err(format!("{}: {value} is outside {LL_MIN}..{LL_MAX}", setting.label()));
-            }
-            if value == 0 {
-                cautions.push(Caution(format!(
-                    "{} = 0 may disable load-line adjustment.",
-                    setting.label()
-                )));
-            }
-            if value > 128 {
-                cautions.push(Caution(format!(
-                    "{} above 128 may increase droop under load.",
-                    setting.label()
-                )));
-            }
-            Ok((value as u16, cautions))
-        }
-    }
+    };
+    Ok((field, cautions))
+}
+
+/// Re-check a field value, whoever produced it.
+pub fn check_field(setting: Setting, field: u16, stock: u16) -> Result<(), String> {
+    let v = match setting.kind() {
+        Kind::Vid => pmbus::vid_field_to_mv(field) as i64,
+        _ => field as i64,
+    };
+    validate(setting, v, Some(stock)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -355,12 +362,16 @@ mod tests {
     #[test]
     fn limits() {
         let gfx = Setting::new(Rail::Gfx, Kind::Vid);
-        assert!(validate(gfx, 405).is_err());
-        assert!(validate(gfx, 7).is_err());
-        assert!(validate(gfx, -85).is_err());
-        assert_eq!(validate(gfx, -80).unwrap().0, pmbus::vid_mv_to_field(-80));
-        assert!(validate(Setting::new(Rail::Gfx, Kind::IGain), 0).is_err());
-        assert!(validate(Setting::new(Rail::Gfx, Kind::IGain), 2048).is_err());
-        assert_eq!(validate(Setting::new(Rail::Gfx, Kind::LlGain), 200).unwrap().1.len(), 1);
+        for bad in [55, 400, 7, -85] {
+            assert!(validate(gfx, bad, None).is_err());
+        }
+        assert_eq!(validate(gfx, 50, None).unwrap().1.len(), 1);
+        let ig = Setting::new(Rail::Gfx, Kind::IGain);
+        assert!(validate(ig, 683, None).is_err(), "no stock, no gain change");
+        for bad in [0, 1, 614, 752, 2047] {
+            assert!(validate(ig, bad, Some(683)).is_err(), "{bad}");
+        }
+        assert!(validate(ig, 683, Some(683)).unwrap().1.is_empty());
+        assert_eq!(validate(ig, 615, Some(683)).unwrap().1.len(), 1);
     }
 }

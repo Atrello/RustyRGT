@@ -5,7 +5,7 @@ voltage offset, IGain and (RDNA4) load-line gain on RDNA3/4 cards through the
 `AMDGPU SMU 0` I2C adapter, like RGT.py 1.2.8-alpha, and reads the same
 profile and backup JSON files.
 
-**Status:** core, CLI and simulated card done (29 unit tests). Read-only probe works on a 7900 XTX on kernel
+**Status:** core, CLI and simulated card done (30 tests incl. GUI). Read-only probe works on a 7900 XTX on kernel
 7.3.5 with the older firmware below. No settings have been written to a real card with this tool.
 
 ## Build
@@ -30,27 +30,29 @@ rgt apply ~/RGT_Profiles/STOCK.json  # preview a RGT.py profile
 rgt restore --write                  # back to the latest automatic backup
 ```
 
-## Safety, compared with RGT.py
+## Write safety
 
-| | RGT.py | rgt-rs |
-|---|---|---|
-| Default mode | writes immediately | read-only; writes need `--write` |
-| Before touching the bus | page select (a write) | pure reads of PAGE first; aborts if the bus is dead |
-| Profile values | writes the whole register from the file | changes only the setting's bits; the card's other bits are kept, and differences are reported |
-| Write check | read-back, error on mismatch | read-back; on mismatch the old value is written back and checked |
-| Failed write | retried up to 2 times | never retried blindly; reads to see if it landed, then restores |
-| Several settings at once | stops part way on error | transaction: earlier writes are rolled back in reverse order |
-| Backup | before each change | before each live change; refuses to write if the backup can't be saved; atomic file write |
-| Board check | before first use | before every apply |
-| PAGE register | any value | only 0, 1, 2; reset to 0 after every access |
-| Audit | console | `~/.local/share/rgt/write-journal.log` |
+Tested on the simulated card only. **Default builds refuse `--write` on a real card**; the `live-writes` feature
+enables it and has never been used.
 
-Limits are refused, never clamped: Core VID -80..+400 mV, Mem -150..+145 mV,
-SoC/USR/DDCI -100..+100 mV (5 mV steps), IGain 1..2047, load-line 0..255.
-Positive voltage offsets, LL=0 and LL>128 need an explicit confirmation.
+- Only registers behind a setting can be written. There is no raw write, so store/restore commands are unreachable
+  by number; but 0x16/0x18 mean RESTORE on page 0, which is why paging is checked.
+- PAGE is read back after every select, checked again after the access, then returned to 0 and checked.
+- Controllers are identified with pure reads first. A PAGE left over from a killed run is reported and reset.
+- 0xFFFF is refused; values used for a write must read the same twice.
+- Steps of at most 25 mV / 16 IGain / 4 load-line, each read back twice.
+- After a failed transfer during a write, nothing but PAGE=0 is sent and the connection refuses further use.
+- Limits: at most +50 mV; gains within 10% of this card's saved stock (`rgt stock save`, once, never overwritten).
+- Cautions need their own confirmation or `--accept-cautions`; `--yes` does not cover them.
+- Exclusive lock on the I2C device; writes also refuse if another visible program has it open.
+- Ctrl-C/TERM/HUP finish the current access, undo a partial apply and leave PAGE at 0.
+- Journal line on disk before each data write; backups are fsynced and never overwritten.
 
-Settings live in the controllers' RAM: they survive driver reloads and reset
-on a full power-off.
+**Remaining risks.** The bus cannot do "page + data" atomically: the SMU, or a program that ignores the lock
+(RGT.py), could move PAGE between the last check and the write. That is detected afterwards, not prevented.
+SIGKILL or power loss can leave PAGE non-zero. Programs run by other users may not be visible. That settings are
+RAM-only, and what these registers do on other pages, is unconfirmed (no datasheet). The driver does not report
+a NACK. Undervolting can still hang the GPU. No claim of zero brick risk.
 
 ## Firmware requirement (Navi31)
 

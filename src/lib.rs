@@ -10,5 +10,6 @@ pub mod gpu;
 pub mod i2c;
 pub mod pmbus;
 pub mod profile;
+pub mod stop;
 pub mod tuner;
 pub mod vr;

@@ -4,6 +4,7 @@
 use crate::gpu::{GpuType, Rail, Setting};
 use crate::i2c::Bus;
 use crate::pmbus;
+use crate::gpu;
 use crate::vr::{Outcome, Policy, Vr, VrError};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,6 +15,7 @@ pub enum TunerError {
     UnknownGpu(u16),
     IdMismatch { addr: u16, expected: u8, got: u16 },
     Unsupported(Setting, GpuType),
+    Refused(String),
     /// Apply stopped part way. `rolled_back` says whether every earlier write
     /// in the same apply was undone.
     ApplyFailed { setting: Setting, cause: VrError, rolled_back: bool },
@@ -27,12 +29,13 @@ impl fmt::Display for TunerError {
             TunerError::IdMismatch { addr, expected, got } => {
                 write!(f, "controller 0x{addr:02X}: expected ID byte 0x{expected:02X}, read 0x{got:04X}")
             }
+            TunerError::Refused(s) => write!(f, "refused: {s}"),
             TunerError::Unsupported(s, g) => write!(f, "{} is not available on {g}", s.label()),
             TunerError::ApplyFailed { setting, cause, rolled_back } => write!(
                 f,
                 "applying {} failed: {cause}. Earlier changes {}",
                 setting.label(),
-                if *rolled_back { "were rolled back" } else { "could NOT all be rolled back" }
+                if *rolled_back { "were rolled back" } else { "could NOT all be rolled back; power the PC off fully" }
             ),
         }
     }
@@ -82,29 +85,43 @@ pub struct Applied {
 pub struct Tuner<B: Bus> {
     pub vr: Vr<B>,
     pub gpu: GpuType,
+    /// This card's stock values. Live writes are refused without it.
+    pub stock: Option<Snapshot>,
+    /// Controllers found on a page other than 0 at connect (now reset).
+    pub pages_fixed: Vec<(u16, u8)>,
 }
 
 impl<B: Bus> Tuner<B> {
-    /// Detect the board type from VR1's IC_DEVICE_ID and check every
-    /// controller's ID. Nothing is written except page selects.
+    /// Identify every controller with pure reads before anything is written.
+    /// Only then is a PAGE left over from a killed run put back to 0.
     pub fn connect(mut vr: Vr<B>) -> Result<Self, TunerError> {
-        // Probe before poke: a pure read of every controller's PAGE register
-        // first, so a dead or refusing bus is found before even a page select.
-        for addr in [crate::gpu::VR1, crate::gpu::VR2] {
-            vr.read_page_reg(addr)?;
-        }
-        let id = vr.read(crate::gpu::VR1, 0, pmbus::IC_DEVICE_ID)?;
+        vr.read_page_reg(gpu::VR1)?;
+        let id = vr.read_unpaged(gpu::VR1, pmbus::IC_DEVICE_ID)?;
         let gpu = GpuType::from_vr1_id(id).ok_or(TunerError::UnknownGpu(id))?;
-        let mut t = Tuner { vr, gpu };
+        let mut t = Tuner { vr, gpu, stock: None, pages_fixed: Vec::new() };
         t.validate()?;
+        for &(addr, _) in gpu.expected_ids() {
+            let page = t.vr.read_page_reg(addr)?;
+            if page != 0 {
+                t.vr.reset_page(addr)?;
+                t.pages_fixed.push((addr, page));
+            }
+        }
         Ok(t)
     }
 
+    /// Check every controller's ID with pure reads. Live mode needs the exact
+    /// words seen on the tested card.
     pub fn validate(&mut self) -> Result<(), TunerError> {
         for &(addr, expected) in self.gpu.expected_ids() {
-            let got = self.vr.read(addr, 0, pmbus::IC_DEVICE_ID)?;
+            let got = self.vr.read_unpaged(addr, pmbus::IC_DEVICE_ID)?;
             if !pmbus::id_has_byte(got, expected) {
                 return Err(TunerError::IdMismatch { addr, expected, got });
+            }
+            if self.vr.policy() == Policy::Live
+                && !self.gpu.exact_ids().is_some_and(|ids| ids.contains(&(addr, got)))
+            {
+                return Err(TunerError::Refused(format!("writing to controller 0x{addr:02X} ID 0x{got:04X} is untested")));
             }
         }
         Ok(())
@@ -112,7 +129,7 @@ impl<B: Bus> Tuner<B> {
 
     pub fn read_setting(&mut self, s: Setting) -> Result<u16, TunerError> {
         let l = s.location(self.gpu).ok_or(TunerError::Unsupported(s, self.gpu))?;
-        Ok(self.vr.read(l.addr, l.page, l.reg)?)
+        Ok(self.vr.read_stable(l)?)
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot, TunerError> {
@@ -145,29 +162,30 @@ impl<B: Bus> Tuner<B> {
         })
     }
 
-    /// Apply changes as one transaction. The board is re-validated first.
-    /// Each register is read live, only the setting's field bits change, and
-    /// the write is verified. If any step fails, every write already made in
-    /// this call is undone in reverse order.
+    /// Apply changes as one transaction: revalidate the board and every value,
+    /// write in verified steps, undo in reverse order on failure. If the
+    /// connection was closed by an unknown state, nothing more is sent.
     pub fn apply(&mut self, changes: &[Change]) -> Result<Vec<Applied>, TunerError> {
         self.validate()?;
-        for c in changes {
+        for (i, c) in changes.iter().enumerate() {
             if c.setting.location(self.gpu).is_none() {
                 return Err(TunerError::Unsupported(c.setting, self.gpu));
+            }
+            if changes[..i].iter().any(|d| d.setting == c.setting) {
+                return Err(TunerError::Refused(format!("{} given twice", c.setting.label())));
+            }
+            if self.policy() == Policy::Live {
+                let stock = self.stock.as_ref().and_then(|s| s.get(&c.setting)).ok_or_else(|| {
+                    TunerError::Refused("no stock values saved for this card".into())
+                })?;
+                let mask = c.setting.field_mask();
+                gpu::check_field(c.setting, c.field & mask, stock & mask).map_err(TunerError::Refused)?;
             }
         }
         let mut done: Vec<Applied> = Vec::new();
         for c in changes {
-            let l = c.setting.location(self.gpu).expect("checked above");
-            let step = (|| -> Result<Applied, VrError> {
-                let old_reg = self.vr.read(l.addr, l.page, l.reg)?;
-                let mask = c.setting.field_mask();
-                let new_reg = (old_reg & !mask) | (c.field & mask);
-                let outcome = self.vr.write(l.addr, l.page, l.reg, new_reg)?;
-                Ok(Applied { setting: c.setting, old_reg, new_reg, outcome })
-            })();
-            match step {
-                Ok(a) => done.push(a),
+            match self.vr.write_setting(self.gpu, c.setting, c.field, false) {
+                Ok((old_reg, new_reg, outcome)) => done.push(Applied { setting: c.setting, old_reg, new_reg, outcome }),
                 Err(cause) => {
                     let rolled_back = self.rollback(&done);
                     return Err(TunerError::ApplyFailed { setting: c.setting, cause, rolled_back });
@@ -179,12 +197,9 @@ impl<B: Bus> Tuner<B> {
 
     fn rollback(&mut self, done: &[Applied]) -> bool {
         let mut all_ok = true;
-        for a in done.iter().rev() {
-            if a.outcome != Outcome::Written {
-                continue;
-            }
-            let l = a.setting.location(self.gpu).expect("applied earlier");
-            all_ok &= self.vr.rollback(l.addr, l.page, l.reg, a.old_reg, a.new_reg);
+        for a in done.iter().rev().filter(|a| a.outcome == Outcome::Written) {
+            // Once poisoned this fails without touching the bus.
+            all_ok &= self.vr.write_setting(self.gpu, a.setting, a.old_reg, true).is_ok();
         }
         all_ok
     }
@@ -198,95 +213,248 @@ impl<B: Bus> Tuner<B> {
 mod tests {
     use super::*;
     use crate::gpu::Kind;
-    use crate::i2c::SimBus;
+    use crate::i2c::{SimBus, EIO};
+    use crate::stop;
+    use std::sync::Mutex;
 
-    fn tuner(bus: SimBus, policy: Policy) -> Tuner<SimBus> {
-        Tuner::connect(Vr::new(bus, policy).without_delays()).unwrap()
+    // The stop flag is global, so tests that use it must not overlap others.
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        stop::set_for_test(false);
+        g
+    }
+
+    fn open(bus: SimBus, policy: Policy) -> Result<Tuner<SimBus>, TunerError> {
+        Tuner::connect(Vr::new(bus, policy).without_delays())
+    }
+    fn live() -> Tuner<SimBus> {
+        let mut t = open(SimBus::rdna3(), Policy::Live).unwrap();
+        t.stock = Some(t.snapshot().unwrap());
+        t
+    }
+    fn ch(r: Rail, k: Kind, field: u16) -> Change {
+        Change { setting: Setting::new(r, k), field }
+    }
+    fn data(t: &Tuner<SimBus>) -> Vec<(u16, u8, u16)> {
+        t.vr.bus().writes.iter().copied().filter(|w| w.1 != 0).collect()
+    }
+    const ALLOWED: [u8; 5] = [0x23, 0x08, 0x18, 0x06, 0x16];
+    fn pages_zero(t: &Tuner<SimBus>) -> bool {
+        t.vr.bus().page.values().all(|&p| p == 0)
+    }
+    fn unknown(e: &TunerError) -> bool {
+        matches!(e, TunerError::ApplyFailed { cause: VrError::Unknown(_), .. })
     }
 
     #[test]
-    fn detects_rdna3_and_rdna4() {
-        assert_eq!(tuner(SimBus::rdna3(), Policy::ReadOnly).gpu, GpuType::Rdna3);
-        let mut b4 = SimBus::rdna4();
-        for p in 0..3 {
-            b4.regs.insert((0x22, p, 0x9A), 0x0068);
-            b4.regs.insert((0x24, p, 0x9A), 0x0068);
-        }
-        assert_eq!(tuner(b4, Policy::ReadOnly).gpu, GpuType::Rdna4);
-    }
-
-    #[test]
-    fn refuses_unknown_board() {
+    fn detection_and_refusals() {
+        let _g = serial();
+        assert_eq!(open(SimBus::rdna3(), Policy::ReadOnly).unwrap().gpu, GpuType::Rdna3);
+        assert_eq!(open(SimBus::rdna4(), Policy::ReadOnly).unwrap().gpu, GpuType::Rdna4);
+        assert!(matches!(open(SimBus::rdna4(), Policy::Live), Err(TunerError::Refused(_))));
+        let mut b = SimBus::rdna3();
+        b.regs.insert((0x26, 0, 0x9A), 0x5603);
+        assert!(open(b.clone(), Policy::ReadOnly).is_ok());
+        assert!(matches!(open(b, Policy::Live), Err(TunerError::Refused(_))), "exact ID for writing");
         let mut b = SimBus::rdna3();
         b.regs.insert((0x22, 0, 0x9A), 0x1234);
-        assert!(matches!(
-            Tuner::connect(Vr::new(b, Policy::ReadOnly).without_delays()),
-            Err(TunerError::UnknownGpu(0x1234))
-        ));
+        assert!(matches!(open(b, Policy::ReadOnly), Err(TunerError::UnknownGpu(0x1234))));
     }
 
     #[test]
-    fn refuses_id_mismatch() {
+    fn nothing_written_before_identification() {
+        let _g = serial();
+        assert!(open(SimBus::rdna3(), Policy::ReadOnly).unwrap().vr.bus().writes.is_empty());
+    }
+
+    #[test]
+    fn leftover_page_is_found_and_reset() {
+        let _g = serial();
         let mut b = SimBus::rdna3();
-        b.regs.insert((0x26, 0, 0x9A), 0x0099);
-        assert!(matches!(
-            Tuner::connect(Vr::new(b, Policy::ReadOnly).without_delays()),
-            Err(TunerError::IdMismatch { addr: 0x26, .. })
-        ));
+        b.page.insert(0x24, 2);
+        let t = open(b, Policy::ReadOnly).unwrap();
+        assert_eq!(t.pages_fixed, vec![(0x24, 2)]);
+        assert!(pages_zero(&t));
     }
 
     #[test]
-    fn snapshot_and_telemetry() {
-        let mut t = tuner(SimBus::rdna3(), Policy::ReadOnly);
-        let snap = t.snapshot().unwrap();
-        assert_eq!(snap.len(), 10);
-        assert_eq!(snap[&Setting::new(Rail::Gfx, Kind::IGain)], 0x22AB);
-        let tel = t.telemetry(Rail::Gfx).unwrap();
-        assert_eq!(tel.millivolts, 695.0);
-        assert_eq!(tel.milliamps, 1000.0);
+    fn read_only_and_dry_run_send_no_data() {
+        let _g = serial();
+        for p in [Policy::ReadOnly, Policy::DryRun] {
+            let mut t = open(SimBus::rdna3(), p).unwrap();
+            t.snapshot().unwrap();
+            t.telemetry(Rail::Gfx).unwrap();
+            let _ = t.apply(&[ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(-50))]);
+            assert!(data(&t).is_empty());
+            assert!(pages_zero(&t));
+        }
     }
 
     #[test]
-    fn apply_preserves_upper_bits() {
-        let mut t = tuner(SimBus::rdna3(), Policy::Live);
-        let s = Setting::new(Rail::Gfx, Kind::IGain);
-        // Field value with junk upper bits must not leak into the register.
-        let r = t.apply(&[Change { setting: s, field: 0xF800 | 600 }]).unwrap();
-        assert_eq!(r[0].new_reg, 0x2258);
-        assert_eq!(t.read_setting(s).unwrap(), 0x2258);
+    fn needs_stock_and_enforces_limits_below_the_cli() {
+        let _g = serial();
+        let mut t = open(SimBus::rdna3(), Policy::Live).unwrap();
+        assert!(matches!(t.apply(&[ch(Rail::Gfx, Kind::Vid, 0x1FF)]), Err(TunerError::Refused(_))));
+        let mut t = live();
+        for bad in [ch(Rail::Gfx, Kind::IGain, 1), ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(400))] {
+            assert!(matches!(t.apply(&[bad]), Err(TunerError::Refused(_))));
+        }
+        assert!(matches!(t.apply(&[ch(Rail::Gfx, Kind::LlGain, 10)]), Err(TunerError::Unsupported(..))));
+        assert!(data(&t).is_empty());
     }
 
     #[test]
-    fn apply_rolls_back_on_failure() {
-        let mut bus = SimBus::rdna3();
-        bus.stuck.push((0x24, 2, 0x08)); // SoC IGain refuses to change
-        let mut t = tuner(bus, Policy::Live);
-        let gfx = Setting::new(Rail::Gfx, Kind::IGain);
-        let soc = Setting::new(Rail::Soc, Kind::IGain);
-        let err = t
-            .apply(&[Change { setting: gfx, field: 600 }, Change { setting: soc, field: 400 }])
-            .unwrap_err();
-        assert!(matches!(err, TunerError::ApplyFailed { rolled_back: true, .. }), "{err}");
-        assert_eq!(t.read_setting(gfx).unwrap(), 0x22AB, "GFX change rolled back");
-        assert_eq!(t.read_setting(soc).unwrap(), 0x4201);
+    fn writes_in_small_steps_and_only_allowed_registers() {
+        let _g = serial();
+        let mut t = live();
+        t.apply(&[ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(-80)), ch(Rail::Ddci, Kind::IGain, 620)]).unwrap();
+        let d = data(&t);
+        assert_eq!(d[..4].iter().map(|w| pmbus::vid_field_to_mv(w.2)).collect::<Vec<_>>(), [-25, -50, -75, -80]);
+        assert!(d.iter().all(|w| ALLOWED.contains(&w.1)));
+        assert_eq!(t.vr.bus().regs[&(0x26, 2, 0x18)], 0x6000 | 620, "upper bits kept");
+        assert!(pages_zero(&t));
     }
 
     #[test]
-    fn dry_run_changes_nothing() {
-        let mut t = tuner(SimBus::rdna3(), Policy::DryRun);
-        let before = t.snapshot().unwrap();
-        let r = t
-            .apply(&[Change { setting: Setting::new(Rail::Gfx, Kind::Vid), field: pmbus::vid_mv_to_field(-50) }])
-            .unwrap();
-        assert_eq!(r[0].outcome, Outcome::DryRun);
-        assert_eq!(t.snapshot().unwrap(), before);
+    fn stuck_page_never_writes_data() {
+        let _g = serial();
+        let mut t = live();
+        t.vr.bus_mut().stuck_page = true;
+        assert!(t.apply(&[ch(Rail::Ddci, Kind::IGain, 620)]).is_err());
+        assert!(data(&t).is_empty());
     }
 
     #[test]
-    fn unsupported_setting_rejected_before_any_write() {
-        let mut t = tuner(SimBus::rdna3(), Policy::Live);
-        let ll = Setting::new(Rail::Gfx, Kind::LlGain);
-        assert!(matches!(t.apply(&[Change { setting: ll, field: 10 }]), Err(TunerError::Unsupported(..))));
-        assert!(t.vr.bus().writes.iter().all(|&(_, reg, _)| reg == 0));
+    fn page_race_at_every_point_never_reports_success() {
+        let _g = serial();
+        let (mut hit, mut wrong) = (0, 0);
+        for n in 0..60 {
+            let mut t = live();
+            t.vr.bus_mut().race = Some(n);
+            let r = t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]); // one step
+            let raced = t.vr.bus().race.is_none();
+            let landed = t.vr.bus().regs[&(0x22, 2, 0x08)] == 0x2000 | 680;
+            if r.is_ok() {
+                assert!(landed, "n={n}: success without the write landing");
+            }
+            if raced {
+                hit += 1;
+            }
+            if t.vr.bus().regs.contains_key(&(0x22, 0, 0x08)) {
+                wrong += 1;
+                assert!(unknown(&r.unwrap_err()), "n={n}");
+                assert!(t.vr.poisoned());
+            }
+            assert!(pages_zero(&t));
+        }
+        assert!(hit > 5, "race never exercised");
+        // Exactly the gap documented in vr.rs: between last check and write.
+        assert_eq!(wrong, 1);
+    }
+
+    #[test]
+    fn unreliable_reads_never_lead_to_a_write() {
+        let _g = serial();
+        for f in [|b: &mut SimBus| b.all_ones = true, |b: &mut SimBus| b.noisy = true] {
+            let mut t = live();
+            f(t.vr.bus_mut());
+            assert!(t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]).is_err());
+            assert!(data(&t).is_empty());
+        }
+    }
+
+    #[test]
+    fn dying_bus_gets_no_blind_restore() {
+        let _g = serial();
+        let mut t = live();
+        t.vr.bus_mut().die_after_write = true;
+        let e = t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]).unwrap_err();
+        assert!(unknown(&e), "{e}");
+        assert_eq!(data(&t).len(), 1, "only the original write");
+        let n = t.vr.bus().writes.len();
+        assert!(matches!(t.vr.read(0x22, 0, 0x8B), Err(VrError::Poisoned)));
+        assert!(t.apply(&[ch(Rail::Gfx, Kind::IGain, 683)]).is_err());
+        assert_eq!(t.vr.bus().writes.len(), n, "poisoned means silent");
+    }
+
+    #[test]
+    fn transfer_failure_at_every_point_is_contained() {
+        let _g = serial();
+        for n in 0..80 {
+            let mut t = live();
+            // Let n transfers pass, then fail one.
+            t.vr.bus_mut().fail_after = Some((n, EIO));
+            let r = t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]);
+            let v = t.vr.bus().regs[&(0x22, 2, 0x08)];
+            if r.is_ok() {
+                assert_eq!(v, 0x2000 | 680, "n={n}");
+            }
+            assert!(v == 0x22AB || v == 0x2000 | 680, "n={n}: 0x{v:04X}");
+            assert!(data(&t).len() <= 1, "n={n}");
+        }
+    }
+
+    #[test]
+    fn corrupted_write_restored_once() {
+        let _g = serial();
+        let mut t = live();
+        t.vr.bus_mut().corrupt = Some((1, 0x1111));
+        let e = t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]).unwrap_err();
+        assert!(matches!(e, TunerError::ApplyFailed { cause: VrError::Mismatch { restored: true, .. }, .. }), "{e}");
+        assert_eq!(t.vr.bus().regs[&(0x22, 2, 0x08)], 0x22AB);
+        let mut t = live();
+        t.vr.bus_mut().corrupt = Some((9, 0x1111));
+        t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]).unwrap_err();
+        assert!(t.vr.poisoned());
+        assert_eq!(data(&t).len(), 2);
+    }
+
+    #[test]
+    fn rejected_setting_rolls_back_earlier_ones() {
+        let _g = serial();
+        let mut t = live();
+        t.vr.bus_mut().stuck.push((0x24, 2, 0x08));
+        let e = t.apply(&[ch(Rail::Gfx, Kind::IGain, 620), ch(Rail::Soc, Kind::IGain, 500)]).unwrap_err();
+        assert!(matches!(e, TunerError::ApplyFailed { rolled_back: true, cause: VrError::NotTaken { .. }, .. }), "{e}");
+        assert_eq!(t.vr.bus().regs[&(0x22, 2, 0x08)], 0x22AB);
+        assert!(pages_zero(&t));
+    }
+
+    #[test]
+    fn ctrl_c_mid_apply_undoes_everything() {
+        let _g = serial();
+        for n in 1..8 {
+            let mut t = live();
+            t.vr.bus_mut().stop_after = Some(n);
+            let r = t.apply(&[ch(Rail::Gfx, Kind::IGain, 620), ch(Rail::Gfx, Kind::Vid, pmbus::vid_mv_to_field(-80))]);
+            stop::set_for_test(false);
+            assert!(pages_zero(&t), "n={n}");
+            if r.is_err() {
+                assert_eq!(t.vr.bus().regs[&(0x22, 2, 0x08)], 0x22AB, "n={n}");
+                assert_eq!(t.vr.bus().regs[&(0x22, 0, 0x23)], 0, "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn journal_failure_blocks_the_write() {
+        let _g = serial();
+        let f = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let mut t = live();
+        let vr = Vr::new(t.vr.bus().clone(), Policy::Live).without_delays().with_journal(f);
+        let stock = t.stock.take();
+        let mut t = Tuner::connect(vr).unwrap();
+        t.stock = stock;
+        assert!(t.apply(&[ch(Rail::Gfx, Kind::IGain, 680)]).is_err());
+        assert!(data(&t).is_empty());
+    }
+
+    #[test]
+    fn bad_pages_and_addresses_refused() {
+        let _g = serial();
+        let mut t = live();
+        assert!(t.vr.read(0x22, 3, 0x8B).is_err());
+        assert!(t.vr.read(0x50, 0, 0x8B).is_err());
     }
 }

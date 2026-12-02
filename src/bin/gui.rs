@@ -5,6 +5,7 @@
 use eframe::egui;
 use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
 use rgt::i2c::{self, Bus, LinuxBus, SimBus};
+use rgt::stop;
 use rgt::tuner::{Snapshot, Telemetry, Tuner};
 use rgt::vr::{Policy, Vr};
 use std::collections::BTreeMap;
@@ -30,9 +31,7 @@ fn open(sim: bool) -> Result<AnyBus, String> {
     if sim {
         return Ok(Box::new(SimBus::rdna3()));
     }
-    let a = i2c::find_smu_adapter(0)
-        .map_err(|e| e.to_string())?
-        .ok_or("no 'AMDGPU SMU 0' I2C adapter found")?;
+    let a = i2c::smu_adapter(None)?;
     let bus = LinuxBus::open(a.number).map_err(|e| format!("/dev/i2c-{}: {e}", a.number))?;
     Ok(Box::new(bus))
 }
@@ -85,6 +84,7 @@ fn worker(sim: bool, rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context) {
 struct App {
     sim: bool,
     link: Option<(Sender<Cmd>, Receiver<Msg>)>,
+    thread: Option<thread::JoinHandle<()>>,
     gpu: Option<GpuType>,
     settings: Snapshot,
     telemetry: BTreeMap<Rail, Telemetry>,
@@ -96,8 +96,16 @@ struct App {
 impl App {
     fn connect(&mut self, sim: bool, ctx: &egui::Context) {
         let (ctx2, (ctx_tx, ctx_rx), (msg_tx, msg_rx)) = (ctx.clone(), channel(), channel());
+        self.close(); // releases the bus lock first
         *self = App { sim, link: Some((ctx_tx, msg_rx)), ..Default::default() };
-        thread::spawn(move || worker(sim, ctx_rx, msg_tx, ctx2));
+        self.thread = Some(thread::spawn(move || worker(sim, ctx_rx, msg_tx, ctx2)));
+    }
+
+    fn close(&mut self) {
+        self.link = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 
     fn send(&self, c: Cmd) {
@@ -125,9 +133,9 @@ impl App {
 }
 
 /// What a typed value would do, using the same limits as the CLI.
-fn preview(s: Setting, reg: u16, text: &str) -> Result<String, String> {
+fn preview(s: Setting, reg: u16, text: &str, stock: Option<u16>) -> Result<String, String> {
     let v: i64 = text.trim().trim_start_matches('+').parse().map_err(|_| "not a whole number".to_string())?;
-    let (field, cautions) = gpu::validate(s, v)?;
+    let (field, cautions) = gpu::validate(s, v, stock)?;
     let new = (reg & !s.field_mask()) | field;
     let mut out = format!("{} (0x{reg:04X} -> 0x{new:04X})", s.describe(field));
     for c in cautions {
@@ -137,8 +145,16 @@ fn preview(s: Setting, reg: u16, text: &str) -> Result<String, String> {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.close();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.drain();
+        if stop::requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Simulated card").clicked() {
@@ -166,7 +182,7 @@ impl eframe::App for App {
                         self.send(Cmd::Refresh);
                     }
                 });
-                ui.label("Typing a value only previews it. This version cannot write.");
+                ui.label("Typing a value only previews it. This version cannot write. Gain limits are shown around the current value, not saved stock.");
                 egui::Grid::new("settings").striped(true).show(ui, |ui| {
                     for (&s, &reg) in &self.settings {
                         ui.label(s.label());
@@ -176,7 +192,7 @@ impl eframe::App for App {
                             if s.kind() == Kind::Vid { "mV" } else { "value" },
                         ));
                         if !text.trim().is_empty() {
-                            match preview(s, reg, text) {
+                            match preview(s, reg, text, Some(reg & s.field_mask())) {
                                 Ok(p) => ui.label(p),
                                 Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
                             };
@@ -204,6 +220,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    stop::install();
     eframe::run_native(
         "RGT (Rust)",
         eframe::NativeOptions::default(),
@@ -222,9 +239,9 @@ mod tests {
     #[test]
     fn preview_uses_limits_and_keeps_other_bits() {
         let s = Setting::new(Rail::Gfx, Kind::IGain);
-        assert!(preview(s, 0x22AB, "600").unwrap().contains("0x2258"));
-        assert!(preview(s, 0x22AB, "4000").is_err());
-        assert!(preview(s, 0x22AB, "x").is_err());
+        assert!(preview(s, 0x22AB, "680", Some(683)).unwrap().contains("0x22A8"));
+        assert!(preview(s, 0x22AB, "4000", Some(683)).is_err());
+        assert!(preview(s, 0x22AB, "x", Some(683)).is_err());
     }
 
     #[test]

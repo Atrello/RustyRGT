@@ -1,96 +1,90 @@
 //! Paged, policy-checked access to the voltage regulators.
 //!
-//! Safety rules enforced here, for every caller:
-//! * The only write a read is allowed to make is a PAGE select (0, 1 or 2),
-//!   and the page is put back to 0 afterwards, as RGT.py does.
-//! * Data writes are refused unless the policy is `Live`. `DryRun` records
-//!   what would be written and touches nothing.
-//! * Every live write is read back. On a mismatch the old value is written
-//!   back and checked, and the error says whether that worked.
-//! * Writes are never retried blindly. A failed write is followed by a read
-//!   to learn whether it landed before anything else happens.
-//! * Every write attempt is recorded in the journal.
+//! Rules enforced here for every caller:
+//! * Only 0x22/0x24/0x26 and pages 0..=2. The only data registers that can be
+//!   written are the ones behind a `Setting`; there is no raw write.
+//! * Every page select is read back before use and checked again after the
+//!   access, then PAGE is returned to 0 and that is checked too.
+//! * 0xFFFF is never accepted as data. Values a write is built from must read
+//!   the same twice.
+//! * Writes go in small steps, each verified by two reads.
+//! * After any failed transfer during a write, or a failed page reset, the
+//!   controller state is unknown: no further data is sent and the object
+//!   refuses all later use. The only thing tried is PAGE = 0.
+//! * A journal line is on disk before each data write.
+//!
+//! Not covered: the bus has no atomic "page + data" transfer, so another
+//! master (the SMU itself, or a program that ignores our lock) could still
+//! move PAGE between the last check and the write. The check after the write
+//! detects that; it cannot prevent it.
 
+use crate::gpu::{GpuType, Kind, Loc, Setting, VR1, VR2, VR3};
 use crate::i2c::{Bus, BusError};
-use crate::pmbus::PAGE;
+use crate::pmbus::{self, PAGE};
+use crate::stop;
 use std::fmt;
+use std::fs::File;
+use std::io::Write as _;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SETTLE: Duration = Duration::from_millis(10);
-const MAX_PAGE: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
-    /// No data writes at all (page selects for reading still happen).
     ReadOnly,
-    /// Validate and log, but do not write.
     DryRun,
-    /// Write, verify, and restore on mismatch.
     Live,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Written,
     Unchanged,
     DryRun,
-    Failed(String),
-    RolledBack,
 }
 
-#[derive(Debug, Clone)]
-pub struct JournalEntry {
-    pub addr: u16,
-    pub page: u8,
-    pub reg: u8,
-    pub old: u16,
-    pub new: u16,
-    pub outcome: Outcome,
-}
-
-impl fmt::Display for JournalEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "0x{:02X} page {} reg 0x{:02X}: 0x{:04X} -> 0x{:04X} {:?}",
-            self.addr, self.page, self.reg, self.old, self.new, self.outcome
-        )
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VrError {
     Bus(BusError),
     WriteBlocked,
-    BadPage(u8),
-    /// The value read back differs from what was written.
-    VerifyFailed { wrote: u16, read: u16, restored: bool },
-    /// The write call failed; `landed` says what a follow-up read found.
-    WriteFailed { err: BusError, landed: Option<bool>, restored: bool },
+    NotAllowed(String),
+    /// PAGE did not read back as the page asked for.
+    Page { addr: u16, want: u8, got: u8 },
+    /// All ones, or two reads that disagree.
+    BadRead { addr: u16, reg: u8, a: u16, b: u16 },
+    /// Register changed between planning the write and doing it.
+    Moved { expected: u16, got: u16 },
+    /// Write had no effect; the old value is still there.
+    NotTaken { wrote: u16 },
+    /// Some other value is there. `restored`: the old value was put back.
+    Mismatch { wrote: u16, read: u16, restored: bool },
+    /// State unknown; nothing more was sent.
+    Unknown(String),
+    /// An earlier failure closed this connection.
+    Poisoned,
+    Interrupted,
+    Journal(String),
 }
 
 impl fmt::Display for VrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use VrError::*;
         match self {
-            VrError::Bus(e) => write!(f, "{e}"),
-            VrError::WriteBlocked => write!(f, "write refused: read-only mode"),
-            VrError::BadPage(p) => write!(f, "refusing to select PMBus page {p}"),
-            VrError::VerifyFailed { wrote, read, restored } => write!(
-                f,
-                "verify failed: wrote 0x{wrote:04X}, read back 0x{read:04X}; old value {}",
-                if *restored { "restored" } else { "COULD NOT BE RESTORED" }
-            ),
-            VrError::WriteFailed { err, landed, restored } => write!(
-                f,
-                "write failed ({err}); value {}; old value {}",
-                match landed {
-                    Some(true) => "landed anyway",
-                    Some(false) => "did not land",
-                    None => "state unknown",
-                },
-                if *restored { "restored" } else { "not restored" }
-            ),
+            Bus(e) => write!(f, "{e}"),
+            WriteBlocked => write!(f, "write refused: not in live mode"),
+            NotAllowed(s) => write!(f, "refused: {s}"),
+            Page { addr, want, got } => write!(f, "0x{addr:02X}: PAGE reads {got}, expected {want}"),
+            BadRead { addr, reg, a, b } => write!(f, "0x{addr:02X} reg 0x{reg:02X}: unreliable read 0x{a:04X}/0x{b:04X}"),
+            Moved { expected, got } => write!(f, "register changed under us: 0x{expected:04X} -> 0x{got:04X}"),
+            NotTaken { wrote } => write!(f, "0x{wrote:04X} was not accepted; the old value is still set"),
+            Mismatch { wrote, read, restored } => write!(
+                f, "wrote 0x{wrote:04X} but read 0x{read:04X}; old value {}",
+                if *restored { "restored" } else { "NOT restored" }),
+            Unknown(s) => write!(f, "state unknown, stopped without sending more data: {s}. Power the PC off fully"),
+            Poisoned => write!(f, "an earlier failure left the controller state unknown; refusing further access"),
+            Interrupted => write!(f, "interrupted"),
+            Journal(s) => write!(f, "cannot write the journal, so not writing to the card: {s}"),
         }
     }
 }
@@ -106,13 +100,39 @@ impl From<BusError> for VrError {
 pub struct Vr<B: Bus> {
     bus: B,
     policy: Policy,
-    pub journal: Vec<JournalEntry>,
+    poisoned: bool,
+    journal: Option<File>,
     settle: Duration,
+}
+
+fn step(kind: Kind) -> i32 {
+    match kind {
+        Kind::Vid => 5, // 25 mV
+        Kind::IGain => 16,
+        Kind::LlGain => 4,
+    }
+}
+
+/// Values to pass through from `old` to `new` (exclusive of old), in field units.
+fn ramp(s: Setting, old: u16, new: u16) -> Vec<u16> {
+    let signed = |v: u16| if s.kind() == Kind::Vid { pmbus::vid_field_to_mv(v) / pmbus::VID_STEP_MV } else { v as i32 };
+    let (mut cur, end, st) = (signed(old), signed(new), step(s.kind()));
+    let mut out = Vec::new();
+    while cur != end {
+        cur += (end - cur).clamp(-st, st);
+        out.push(cur as i16 as u16 & s.field_mask());
+    }
+    out
 }
 
 impl<B: Bus> Vr<B> {
     pub fn new(bus: B, policy: Policy) -> Self {
-        Self { bus, policy, journal: Vec::new(), settle: SETTLE }
+        Self { bus, policy, poisoned: false, journal: None, settle: SETTLE }
+    }
+
+    pub fn with_journal(mut self, f: File) -> Self {
+        self.journal = Some(f);
+        self
     }
 
     /// For tests: no sleeps.
@@ -133,233 +153,213 @@ impl<B: Bus> Vr<B> {
         &mut self.bus
     }
 
+    pub fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     fn pause(&self) {
         if !self.settle.is_zero() {
             sleep(self.settle);
         }
     }
 
-    fn select_page(&mut self, addr: u16, page: u8) -> Result<(), VrError> {
-        if page > MAX_PAGE {
-            return Err(VrError::BadPage(page));
+    fn gate(&self, addr: u16, page: u8) -> Result<(), VrError> {
+        if self.poisoned {
+            return Err(VrError::Poisoned);
         }
-        self.bus.write_byte_data(addr, PAGE, page)?;
-        self.pause();
+        if ![VR1, VR2, VR3].contains(&addr) || page > 2 {
+            return Err(VrError::NotAllowed(format!("address 0x{addr:02X} page {page}")));
+        }
         Ok(())
     }
 
-    fn reset_page(&mut self, addr: u16) {
-        // Best effort, like RGT.py. A failure here is reported by the next op.
-        let _ = self.bus.write_byte_data(addr, PAGE, 0);
-        self.pause();
-    }
-
-    /// Read a word without touching PAGE. Only for unpaged registers.
-    pub fn read_unpaged(&mut self, addr: u16, reg: u8) -> Result<u16, VrError> {
-        Ok(self.bus.read_word_data(addr, reg)?)
-    }
-
-    /// Read the PAGE register itself. Pure read.
+    /// Pure reads: no page select.
     pub fn read_page_reg(&mut self, addr: u16) -> Result<u8, VrError> {
+        self.gate(addr, 0)?;
         Ok(self.bus.read_byte_data(addr, PAGE)?)
     }
 
-    /// Paged word read with one retry on a transient error.
+    pub fn read_unpaged(&mut self, addr: u16, reg: u8) -> Result<u16, VrError> {
+        self.gate(addr, 0)?;
+        let v = self.bus.read_word_data(addr, reg)?;
+        if v == 0xFFFF {
+            return Err(VrError::BadRead { addr, reg, a: v, b: v });
+        }
+        Ok(v)
+    }
+
+    fn check_page(&mut self, addr: u16, want: u8) -> Result<(), VrError> {
+        let got = self.bus.read_byte_data(addr, PAGE)?;
+        if got == want { Ok(()) } else { Err(VrError::Page { addr, want, got }) }
+    }
+
+    fn select(&mut self, addr: u16, page: u8) -> Result<(), VrError> {
+        self.bus.write_byte_data(addr, PAGE, page)?;
+        self.pause();
+        self.check_page(addr, page)
+    }
+
+    /// Put PAGE back to 0 and check. Failure poisons the connection.
+    pub fn reset_page(&mut self, addr: u16) -> Result<(), VrError> {
+        let r = self.select(addr, 0);
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
+    }
+
+    /// Run `f` with a verified page. PAGE is checked again afterwards and
+    /// always returned to 0. A reset failure outranks f's result.
+    fn paged<T>(&mut self, addr: u16, page: u8, f: impl FnOnce(&mut Self) -> Result<T, VrError>) -> Result<T, VrError> {
+        self.gate(addr, page)?;
+        let r = self.select(addr, page).and_then(|_| f(self)).and_then(|v| self.check_page(addr, page).map(|_| v));
+        let reset = self.reset_page(addr);
+        match (r, reset) {
+            (r, Ok(())) => r,
+            (Ok(_), Err(e)) => Err(VrError::Unknown(format!("PAGE reset failed: {e}"))),
+            (Err(a), Err(e)) => Err(VrError::Unknown(format!("{a}; PAGE reset failed: {e}"))),
+        }
+    }
+
+    fn word(&mut self, addr: u16, reg: u8) -> Result<u16, VrError> {
+        let v = self.bus.read_word_data(addr, reg)?;
+        if v == 0xFFFF { Err(VrError::BadRead { addr, reg, a: v, b: v }) } else { Ok(v) }
+    }
+
+    fn word_twice(&mut self, addr: u16, reg: u8) -> Result<u16, VrError> {
+        let (a, b) = (self.word(addr, reg)?, self.word(addr, reg)?);
+        if a == b { Ok(a) } else { Err(VrError::BadRead { addr, reg, a, b }) }
+    }
+
+    fn retry<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T, VrError>) -> Result<T, VrError> {
+        if stop::requested() {
+            return Err(VrError::Interrupted);
+        }
+        match f(self) {
+            Err(VrError::Bus(e)) if e.is_transient() && !self.poisoned => f(self),
+            r => r,
+        }
+    }
+
+    /// One paged read (telemetry).
     pub fn read(&mut self, addr: u16, page: u8, reg: u8) -> Result<u16, VrError> {
-        let mut last = None;
-        for _attempt in 0..2 {
-            let r = self.read_once(addr, page, reg);
-            match r {
-                Ok(v) => return Ok(v),
-                Err(VrError::Bus(e)) if e.is_transient() => {
-                    last = Some(e);
-                    self.pause();
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(VrError::Bus(last.expect("loop ran")))
+        self.retry(|s| s.paged(addr, page, |s| s.word(addr, reg)))
     }
 
-    fn read_once(&mut self, addr: u16, page: u8, reg: u8) -> Result<u16, VrError> {
-        self.select_page(addr, page)?;
-        let r = self.bus.read_word_data(addr, reg);
-        self.reset_page(addr);
-        Ok(r?)
+    /// Paged read that must agree twice (settings).
+    pub fn read_stable(&mut self, l: Loc) -> Result<u16, VrError> {
+        self.retry(|s| s.paged(l.addr, l.page, |s| s.word_twice(l.addr, l.reg)))
     }
 
-    /// Write `new` to a paged register under the current policy.
-    pub fn write(&mut self, addr: u16, page: u8, reg: u8, new: u16) -> Result<Outcome, VrError> {
-        if reg == PAGE {
-            return Err(VrError::BadPage(page));
-        }
+    fn log(&mut self, text: &str) -> Result<(), VrError> {
+        let Some(f) = &mut self.journal else {
+            return if cfg!(test) { Ok(()) } else { Err(VrError::Journal("no journal open".into())) };
+        };
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        writeln!(f, "{t} {text}").and_then(|_| f.sync_data()).map_err(|e| VrError::Journal(e.to_string()))
+    }
+
+    /// Change one setting's field. `undo` is for rollback: it ignores Ctrl-C.
+    pub(crate) fn write_setting(&mut self, gpu: GpuType, s: Setting, field: u16, undo: bool) -> Result<(u16, u16, Outcome), VrError> {
         if self.policy == Policy::ReadOnly {
             return Err(VrError::WriteBlocked);
         }
-        let old = self.read(addr, page, reg)?;
-        let mut entry = JournalEntry { addr, page, reg, old, new, outcome: Outcome::Unchanged };
-
+        let l = s.location(gpu).ok_or_else(|| VrError::NotAllowed(format!("{} on {gpu}", s.label())))?;
+        if !undo && stop::requested() {
+            return Err(VrError::Interrupted);
+        }
+        // Not read_stable(): that stops on Ctrl-C, and an undo must not.
+        let old = self.paged(l.addr, l.page, |v| v.word_twice(l.addr, l.reg))?;
+        let mask = s.field_mask();
+        let new = (old & !mask) | (field & mask);
         if old == new {
-            self.journal.push(entry);
-            return Ok(Outcome::Unchanged);
+            return Ok((old, new, Outcome::Unchanged));
         }
         if self.policy == Policy::DryRun {
-            entry.outcome = Outcome::DryRun;
-            self.journal.push(entry);
-            return Ok(Outcome::DryRun);
+            return Ok((old, new, Outcome::DryRun));
         }
-
-        let result = self.live_write(addr, page, reg, old, new);
-        entry.outcome = match &result {
-            Ok(_) => Outcome::Written,
-            Err(e) => Outcome::Failed(e.to_string()),
-        };
-        self.journal.push(entry);
-        result.map(|_| Outcome::Written)
-    }
-
-    fn raw_write_verify(&mut self, addr: u16, page: u8, reg: u8, value: u16) -> Result<Result<(), u16>, BusError> {
-        // Returns Ok(Ok) if verified, Ok(Err(read)) on mismatch, Err on bus error.
-        self.select_page(addr, page).map_err(|e| match e {
-            VrError::Bus(b) => b,
-            other => BusError::new(crate::i2c::EINVAL, other.to_string()),
-        })?;
-        let w = self.bus.write_word_data(addr, reg, value);
-        self.pause();
-        let rb = self.bus.read_word_data(addr, reg);
-        self.reset_page(addr);
-        w?;
-        let rb = rb?;
-        Ok(if rb == value { Ok(()) } else { Err(rb) })
-    }
-
-    fn restore(&mut self, addr: u16, page: u8, reg: u8, old: u16) -> bool {
-        matches!(self.raw_write_verify(addr, page, reg, old), Ok(Ok(())))
-    }
-
-    fn live_write(&mut self, addr: u16, page: u8, reg: u8, old: u16, new: u16) -> Result<(), VrError> {
-        match self.raw_write_verify(addr, page, reg, new) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(read)) => {
-                let restored = self.restore(addr, page, reg, old);
-                Err(VrError::VerifyFailed { wrote: new, read, restored })
+        let mut cur = old;
+        for f in ramp(s, old & mask, field & mask) {
+            let next = (old & !mask) | f;
+            let r = if !undo && stop::requested() { Err(VrError::Interrupted) } else { self.one_write(l, cur, next) };
+            if let Err(e) = r {
+                // Walk back the steps that did land, if the bus is healthy.
+                if cur != old && !self.poisoned {
+                    if let Err(e2) = self.walk_back(l, s, cur, old) {
+                        self.poisoned = true;
+                        return Err(VrError::Unknown(format!("{e}; undoing earlier steps failed: {e2}")));
+                    }
+                }
+                return Err(e);
             }
-            Err(err) => {
-                // Find out what actually happened before doing anything else.
-                let landed = self.read(addr, page, reg).ok().map(|v| v == new);
-                let current_is_old = self.read(addr, page, reg).ok() == Some(old);
-                let restored = if current_is_old { true } else { self.restore(addr, page, reg, old) };
-                Err(VrError::WriteFailed { err, landed, restored })
-            }
+            cur = next;
         }
+        Ok((old, new, Outcome::Written))
     }
 
-    /// Undo a write that succeeded earlier (used for transaction rollback).
-    pub fn rollback(&mut self, addr: u16, page: u8, reg: u8, old: u16, new: u16) -> bool {
+    fn walk_back(&mut self, l: Loc, s: Setting, from: u16, to: u16) -> Result<(), VrError> {
+        let mask = s.field_mask();
+        let mut cur = from;
+        for f in ramp(s, from & mask, to & mask) {
+            let next = (to & !mask) | f;
+            self.one_write(l, cur, next)?;
+            cur = next;
+        }
+        Ok(())
+    }
+
+    /// One verified register write. `l` always comes from a Setting.
+    fn one_write(&mut self, l: Loc, old: u16, new: u16) -> Result<(), VrError> {
         if self.policy != Policy::Live {
-            return true;
+            return Err(VrError::WriteBlocked);
         }
-        let ok = self.restore(addr, page, reg, old);
-        self.journal.push(JournalEntry {
-            addr,
-            page,
-            reg,
-            old: new,
-            new: old,
-            outcome: if ok { Outcome::RolledBack } else { Outcome::Failed("rollback failed".into()) },
+        let what = format!("0x{:02X} page {} reg 0x{:02X} 0x{old:04X} -> 0x{new:04X}", l.addr, l.page, l.reg);
+        self.log(&format!("INTENT {what}"))?;
+        // Set once data may have been sent: from then on any failure other
+        // than a clean, page-checked mismatch means "unknown".
+        let mut sent = false;
+        let r = self.paged(l.addr, l.page, |v| {
+            let now = v.word_twice(l.addr, l.reg)?;
+            if now != old {
+                return Err(VrError::Moved { expected: old, got: now });
+            }
+            v.check_page(l.addr, l.page)?;
+            sent = true;
+            v.bus.write_word_data(l.addr, l.reg, new)?;
+            v.pause();
+            v.check_page(l.addr, l.page)?;
+            let got = v.word_twice(l.addr, l.reg)?;
+            v.check_page(l.addr, l.page)?;
+            if got == new || got == old {
+                return Ok(got);
+            }
+            // A third value, read cleanly on the right page: put back once.
+            v.bus.write_word_data(l.addr, l.reg, old)?;
+            v.pause();
+            v.check_page(l.addr, l.page)?;
+            let back = v.word_twice(l.addr, l.reg)?;
+            Err(VrError::Mismatch { wrote: new, read: got, restored: back == old })
         });
-        ok
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::i2c::{SimBus, EIO};
-
-    fn vr(policy: Policy) -> Vr<SimBus> {
-        Vr::new(SimBus::rdna3(), policy).without_delays()
-    }
-
-    #[test]
-    fn read_restores_page_zero() {
-        let mut v = vr(Policy::ReadOnly);
-        assert_eq!(v.read(0x22, 2, 0x08).unwrap(), 0x22AB);
-        assert_eq!(v.read_page_reg(0x22).unwrap(), 0);
-        // Only page selects were written.
-        assert!(v.bus().writes.iter().all(|&(_, reg, _)| reg == PAGE));
-    }
-
-    #[test]
-    fn read_only_blocks_writes() {
-        let mut v = vr(Policy::ReadOnly);
-        assert!(matches!(v.write(0x22, 2, 0x08, 0x2258), Err(VrError::WriteBlocked)));
-        assert!(v.bus().writes.iter().all(|&(_, reg, _)| reg == PAGE));
-    }
-
-    #[test]
-    fn dry_run_does_not_write_data() {
-        let mut v = vr(Policy::DryRun);
-        assert_eq!(v.write(0x22, 2, 0x08, 0x2258).unwrap(), Outcome::DryRun);
-        assert_eq!(v.read(0x22, 2, 0x08).unwrap(), 0x22AB);
-        assert!(v.bus().writes.iter().all(|&(_, reg, _)| reg == PAGE));
-    }
-
-    #[test]
-    fn bad_page_refused() {
-        let mut v = vr(Policy::Live);
-        assert!(matches!(v.read(0x22, 3, 0x08), Err(VrError::BadPage(3))));
-        assert!(matches!(v.write(0x22, 0, PAGE, 1), Err(VrError::BadPage(_))));
-    }
-
-    #[test]
-    fn live_write_verifies() {
-        let mut v = vr(Policy::Live);
-        assert_eq!(v.write(0x22, 2, 0x08, 0x2258).unwrap(), Outcome::Written);
-        assert_eq!(v.read(0x22, 2, 0x08).unwrap(), 0x2258);
-    }
-
-    #[test]
-    fn unchanged_value_is_not_written() {
-        let mut v = vr(Policy::Live);
-        assert_eq!(v.write(0x22, 2, 0x08, 0x22AB).unwrap(), Outcome::Unchanged);
-        assert!(v.bus().writes.iter().all(|&(_, reg, _)| reg == PAGE));
-    }
-
-    #[test]
-    fn stuck_register_reports_verify_failure() {
-        let mut v = vr(Policy::Live);
-        v.bus_mut().stuck.push((0x22, 2, 0x08));
-        match v.write(0x22, 2, 0x08, 0x2258) {
-            Err(VrError::VerifyFailed { read, restored, .. }) => {
-                assert_eq!(read, 0x22AB);
-                assert!(restored);
+        let r = match r {
+            Ok(got) if got == new => Ok(()),
+            Ok(_) => Err(VrError::NotTaken { wrote: new }),
+            Err(e @ VrError::Mismatch { .. }) => {
+                self.poisoned |= !matches!(e, VrError::Mismatch { restored: true, .. });
+                Err(e)
             }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejected_write_is_checked_not_retried() {
-        let mut v = vr(Policy::Live);
-        v.bus_mut().reject_writes.push((0x22, 2, 0x08));
-        match v.write(0x22, 2, 0x08, 0x2258) {
-            Err(VrError::WriteFailed { landed, restored, .. }) => {
-                assert_eq!(landed, Some(false));
-                assert!(restored);
+            Err(e) if sent => {
+                self.poisoned = true;
+                Err(match e {
+                    u @ VrError::Unknown(_) => u,
+                    e => VrError::Unknown(e.to_string()),
+                })
             }
-            other => panic!("{other:?}"),
-        }
-        let data_writes = v.bus().writes.iter().filter(|&&(_, reg, _)| reg != PAGE).count();
-        assert_eq!(data_writes, 0);
-    }
-
-    #[test]
-    fn transient_read_retried_once() {
-        let mut v = vr(Policy::ReadOnly);
-        v.bus_mut().fail_next = Some((1, EIO));
-        assert_eq!(v.read(0x22, 2, 0x08).unwrap(), 0x22AB);
-        v.bus_mut().fail_next = Some((4, EIO));
-        assert!(v.read(0x22, 2, 0x08).is_err());
+            Err(e) => Err(e),
+        };
+        let _ = self.log(&match &r {
+            Ok(()) => format!("OK {what}"),
+            Err(e) => format!("FAILED {what}: {e}"),
+        });
+        r
     }
 }

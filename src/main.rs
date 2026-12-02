@@ -5,8 +5,10 @@
 
 use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
 use rgt::i2c::{self, Bus, LinuxBus, SimBus};
+use rgt::pmbus;
 use rgt::profile;
-use rgt::tuner::{Change, Snapshot, Tuner};
+use rgt::stop;
+use rgt::tuner::{Change, Snapshot, Tuner, TunerError};
 use rgt::vr::{Outcome, Policy, Vr};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -30,13 +32,16 @@ Commands that change the card (preview only unless --write):
                                rail: core|soc|usr|mem|ddci
                                vid in mV (5 mV steps), igain 1-2047, ll 0-255
   apply <profile.json> [--write] [--yes]
-  restore [FILE] [--write] [--yes]   default: the latest automatic backup
+  restore [FILE] [--write] [--yes]   default: this card's saved stock values
+  stock save                   save stock values once, right after a full
+                               power-off and before any tuning
 
 Options:
   --bus N    use /dev/i2c-N instead of finding 'AMDGPU SMU 0'
   --sim      use a simulated RDNA3 card (for trying the tool safely)
   --write    actually write (otherwise: dry run)
-  --yes      skip confirmation prompts (still backs up and verifies)
+  --yes      skip the normal confirmation (not cautions)
+  --accept-cautions   also accept cautions
 ";
 
 struct Opts {
@@ -44,6 +49,7 @@ struct Opts {
     sim: bool,
     write: bool,
     yes: bool,
+    cautions: bool,
     rails: Option<String>,
     interval_ms: u64,
     count: Option<u64>,
@@ -51,7 +57,7 @@ struct Opts {
 }
 
 fn parse_args() -> Opts {
-    let mut o = Opts { bus: None, sim: false, write: false, yes: false, rails: None, interval_ms: 1000, count: None, args: vec![] };
+    let mut o = Opts { bus: None, sim: false, write: false, yes: false, cautions: false, rails: None, interval_ms: 1000, count: None, args: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -59,6 +65,7 @@ fn parse_args() -> Opts {
             "--sim" => o.sim = true,
             "--write" => o.write = true,
             "--yes" | "-y" => o.yes = true,
+            "--accept-cautions" => o.cautions = true,
             "--rails" => o.rails = it.next(),
             "--interval" => o.interval_ms = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--interval needs ms")),
             "--count" => o.count = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("--count needs a number"))),
@@ -86,54 +93,64 @@ fn data_dir() -> PathBuf {
     base.join("rgt")
 }
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+fn now() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
 fn confirm(prompt: &str) -> bool {
     print!("{prompt} Type yes to continue: ");
     let _ = io::stdout().flush();
+    // PAGE is 0 here, so Ctrl-C may simply end the program.
+    stop::uninstall();
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).is_ok() && line.trim() == "yes"
+    let ok = io::stdin().lock().read_line(&mut line).is_ok() && line.trim() == "yes";
+    stop::install();
+    ok
 }
 
-fn open_linux(o: &Opts) -> LinuxBus {
-    let number = match o.bus {
-        Some(n) => n,
-        None => match i2c::find_smu_adapter(0) {
-            Ok(Some(a)) => {
-                eprintln!(
-                    "Using /dev/i2c-{} ({}{})",
-                    a.number,
-                    a.name,
-                    a.pci_slot().map(|s| format!(", GPU {s}")).unwrap_or_default()
-                );
-                a.number
-            }
-            Ok(None) => die("no 'AMDGPU SMU 0' I2C adapter found. Load i2c-dev: sudo modprobe i2c-dev"),
-            Err(e) => die(&format!("cannot list I2C adapters: {e}")),
-        },
-    };
-    LinuxBus::open(number).unwrap_or_else(|e| {
-        die(&format!("cannot open /dev/i2c-{number}: {e}. Run as root or join the i2c group."))
-    })
+fn open_linux(o: &Opts) -> (LinuxBus, i2c::Adapter) {
+    let a = i2c::smu_adapter(o.bus).unwrap_or_else(|e| die(&e));
+    eprintln!("Using /dev/i2c-{} (GPU {})", a.number, a.pci_slot().unwrap_or_default());
+    let bus = LinuxBus::open(a.number).unwrap_or_else(|e| die(&format!("cannot open /dev/i2c-{}: {e}", a.number)));
+    if o.write {
+        if !cfg!(feature = "live-writes") {
+            die("this build cannot write to a real card (needs the live-writes feature)");
+        }
+        if !a.is_tested_gpu() {
+            die("writing is only allowed on the tested GPU (1002:744c rev c8)");
+        }
+        let others = bus.other_users();
+        if !others.is_empty() {
+            die(&format!("other programs have this bus open (PIDs {})", others.join(", ")));
+        }
+    }
+    (bus, a)
+}
+
+fn open_journal() -> std::fs::File {
+    let d = data_dir();
+    std::fs::create_dir_all(&d)
+        .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(d.join("write-journal.log")))
+        .unwrap_or_else(|e| die(&format!("cannot open the write journal: {e}")))
 }
 
 fn connect<B: Bus>(bus: B, policy: Policy) -> Tuner<B> {
-    match Tuner::connect(Vr::new(bus, policy)) {
+    let mut vr = Vr::new(bus, policy);
+    if policy == Policy::Live {
+        vr = vr.with_journal(open_journal());
+    }
+    match Tuner::connect(vr) {
         Ok(t) => {
             eprintln!("{} board detected, controller IDs check out.", t.gpu);
+            for (addr, page) in &t.pages_fixed {
+                eprintln!("WARNING: 0x{addr:02X} was left on page {page} by an earlier program; reset to 0.");
+            }
             t
         }
         Err(e) => {
-            eprintln!("rgt: could not talk to the voltage controllers: {e}");
-            if let rgt::tuner::TunerError::Vr(rgt::vr::VrError::Bus(b)) = &e {
-                if b.errno == i2c::EIO {
-                    eprintln!(
-                        "The GPU's SMU firmware rejected the I2C transfer. This is the failure seen on\n\
-                         kernel 7.3 / recent firmware; see README.md. Nothing was written."
-                    );
-                }
+            eprintln!("rgt: could not connect to the voltage controllers: {e}");
+            if matches!(&e, TunerError::Vr(rgt::vr::VrError::Bus(b)) if b.errno == i2c::EIO) {
+                eprintln!("This is what newer SMU firmware does. See README.md.");
             }
             exit(1)
         }
@@ -149,7 +166,7 @@ fn print_snapshot(gpu: GpuType, snap: &Snapshot) {
     let _ = gpu;
 }
 
-fn run<B: Bus>(o: &Opts, bus: B) {
+fn run<B: Bus>(o: &Opts, bus: B, card: Option<String>) {
     let cmd = o.args.first().map(String::as_str).unwrap_or("status");
     let policy = match cmd {
         "set" | "apply" | "restore" => {
@@ -162,7 +179,29 @@ fn run<B: Bus>(o: &Opts, bus: B) {
         _ => Policy::ReadOnly,
     };
     let mut t = connect(bus, policy);
+    let stock_path = card.map(|c| data_dir().join(format!("stock-{c}.json")));
+    if let Some(p) = stock_path.as_ref().filter(|p| p.exists()) {
+        t.stock = Some(profile::load_snapshot(p, t.gpu).unwrap_or_else(|e| die(&e)));
+    }
     match cmd {
+        "stock" => {
+            if o.args.get(1).map(String::as_str) != Some("save") {
+                die("usage: rgt stock save");
+            }
+            let p = stock_path.unwrap_or_else(|| die("this card has no unique ID, so stock values cannot be tied to it"));
+            if p.exists() {
+                die(&format!("{} already exists and is never overwritten", p.display()));
+            }
+            let snap = t.snapshot().unwrap_or_else(|e| die(&e.to_string()));
+            if snap.iter().any(|(s, v)| s.kind() == Kind::Vid && v & pmbus::VID_MASK != 0) {
+                die("a voltage offset is set, so this is not stock. Power off fully first");
+            }
+            print_snapshot(t.gpu, &snap);
+            if !confirm("\nAre these untouched values, read after a full power-off?") {
+                return;
+            }
+            write_backup(&p, &snap);
+        }
         "status" => cmd_status(&mut t),
         "telemetry" => cmd_telemetry(&mut t, o),
         "backup" => {
@@ -181,18 +220,19 @@ fn run<B: Bus>(o: &Opts, bus: B) {
             };
             let value: i64 = value.trim_start_matches('+').parse().unwrap_or_else(|_| die("value must be an integer"));
             let setting = Setting::new(rail, kind);
-            let (field, cautions) = gpu::validate(setting, value).unwrap_or_else(|e| die(&e));
+            let (field, cautions) = gpu::validate(setting, value, t.stock.as_ref().and_then(|s| s.get(&setting)).map(|v| v & setting.field_mask())).unwrap_or_else(|e| die(&e));
             change(&mut t, o, vec![Change { setting, field }], cautions.into_iter().map(|c| c.0).collect(), vec![]);
         }
         "apply" | "restore" => {
             let path = match (cmd, o.args.get(1)) {
                 (_, Some(p)) => PathBuf::from(p),
-                ("restore", None) => latest_backup().unwrap_or_else(|| die("no automatic backup found")),
+                ("restore", None) => stock_path.filter(|p| p.exists())
+                    .unwrap_or_else(|| die("no stock values saved for this card (rgt stock save)")),
                 _ => die("usage: rgt apply <profile.json>"),
             };
             let raw = profile::load_raw(&path).unwrap_or_else(|e| die(&e));
             let live = t.snapshot().unwrap_or_else(|e| die(&e.to_string()));
-            let plan = profile::plan(&raw, t.gpu, &live).unwrap_or_else(|e| die(&e));
+            let plan = profile::plan(&raw, t.gpu, &live, t.stock.as_ref()).unwrap_or_else(|e| die(&e));
             println!("Profile: {}", path.display());
             change(&mut t, o, plan.changes, plan.cautions.into_iter().map(|c| c.0).collect(), plan.notes);
         }
@@ -233,7 +273,15 @@ fn cmd_telemetry<B: Bus>(t: &mut Tuner<B>, o: &Opts) {
                     tl.milliamps / 1000.0,
                     tl.watts()
                 ),
-                Err(e) => eprintln!("{}: {e}", r.name()),
+                Err(e) => {
+                    // Never hammer a failing bus. PAGE was reset on the way out.
+                    eprintln!("{}: {e}", r.name());
+                    if stop::requested() && !t.vr.poisoned() {
+                        eprintln!("Stopped. All controllers are on page 0.");
+                        return;
+                    }
+                    exit(1)
+                }
             }
         }
         n += 1;
@@ -241,19 +289,14 @@ fn cmd_telemetry<B: Bus>(t: &mut Tuner<B>, o: &Opts) {
             break;
         }
         let interval = Duration::from_millis(o.interval_ms.max(50));
-        sleep(interval.saturating_sub(tick.elapsed()));
+        while tick.elapsed() < interval && !stop::requested() {
+            sleep(Duration::from_millis(20));
+        }
     }
 }
 
 fn auto_backup_path() -> PathBuf {
     data_dir().join("backups").join(format!("backup-{}.json", now()))
-}
-
-fn latest_backup() -> Option<PathBuf> {
-    let dir = data_dir().join("backups");
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-    v.sort();
-    v.pop()
 }
 
 fn write_backup(path: &Path, snap: &Snapshot) {
@@ -299,23 +342,22 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
 
     // Live: back up first; refuse to continue if the backup can't be saved.
     write_backup(&auto_backup_path(), &live);
+    if !cautions.is_empty() && !o.cautions && !confirm("\nAccept the cautions above?") {
+        println!("Cancelled. Nothing was written.");
+        return;
+    }
     if !o.yes && !confirm("\nThis writes to your GPU's voltage controllers.") {
         println!("Cancelled. Nothing was written.");
         return;
     }
     let result = t.apply(&changes);
     let log = data_dir().join("write-journal.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        for e in &t.vr.journal {
-            let _ = writeln!(f, "{} {e}", now());
-        }
-    }
     match result {
         Ok(applied) => {
             for a in applied {
                 println!("{}: 0x{:04X} -> 0x{:04X} {:?}", a.setting.label(), a.old_reg, a.new_reg, a.outcome);
             }
-            println!("Done. Verified by read-back. Settings reset on a full power-off.");
+            println!("Done. Each step was read back twice.");
         }
         Err(e) => {
             eprintln!("rgt: {e}");
@@ -327,11 +369,12 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
 
 fn main() {
     let o = parse_args();
+    stop::install();
     if o.sim {
         eprintln!("Using a SIMULATED RDNA3 card. Nothing touches hardware.");
-        run(&o, SimBus::rdna3());
+        run(&o, SimBus::rdna3(), Some("sim".into()));
     } else {
-        let bus = open_linux(&o);
-        run(&o, bus);
+        let (bus, a) = open_linux(&o);
+        run(&o, bus, a.card_id());
     }
 }

@@ -24,6 +24,8 @@ required-features = ["gui"]
 
 [features]
 gui = ["dep:eframe"]
+# Off: --write is refused on a real card. Only enable after a reviewed first write.
+live-writes = []
 
 [dependencies]
 serde_json = "1"
