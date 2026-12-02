@@ -3,6 +3,7 @@
 //! setting. Starts on the simulated card; the real card needs a click.
 
 use eframe::egui;
+use rgt::firmware;
 use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
 use rgt::i2c::{self, Bus, LinuxBus, SimBus};
 use rgt::stop;
@@ -91,6 +92,82 @@ struct App {
     edits: BTreeMap<Setting, String>,
     polling: bool,
     error: Option<String>,
+    show_settings: bool,
+    fw: FwPanel,
+}
+
+#[derive(Default)]
+struct FwPanel {
+    typed: String,
+    read_steps: bool,
+    job: Option<Receiver<String>>,
+    result: Option<String>,
+}
+
+/// Runs the CLI next to this program as root through pkexec, so the GUI
+/// itself never has root. The CLI repeats every check.
+fn fw_job(action: &'static str, ctx: egui::Context) -> Receiver<String> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let out = std::env::current_exe()
+            .map(|e| e.with_file_name("rgt"))
+            .and_then(|exe| std::process::Command::new("pkexec").arg(exe).args(["firmware", action, "--yes"]).output());
+        let text = match out {
+            Ok(o) if o.status.success() => format!("{action} finished. Reboot to load the change."),
+            Ok(o) => format!("{action} FAILED ({}).\n{}", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => format!("{action} could not start: {e}"),
+        };
+        let _ = tx.send(text);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+impl FwPanel {
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(r) = self.job.as_ref().and_then(|j| j.try_recv().ok()) {
+            self.result = Some(r);
+            self.job = None;
+        }
+        let st = firmware::Sys::real().status();
+        let exe = std::env::current_exe().map(|e| e.with_file_name("rgt")).unwrap_or_else(|_| "rgt".into());
+        ui.heading("Compatible GPU firmware");
+        ui.label(format!("Override files: {:?}. {}", st.state,
+            if st.active() { "The compatible firmware is running." } else { "The running firmware is not the override." }));
+        if let Some(r) = &self.result {
+            ui.strong(r);
+        }
+        if self.job.is_some() {
+            ui.label("Working. Do not close this window or reboot.");
+            return;
+        }
+        ui.separator();
+        if let Err(e) = &st.eligible {
+            ui.label(format!("Install is not offered here: {e}."));
+        } else if st.state != firmware::State::Installed {
+            ui.label(firmware::RISKS);
+            ui.strong(firmware::recovery(&exe));
+            if ui.button("Copy recovery steps").clicked() {
+                ui.ctx().copy_text(firmware::recovery(&exe));
+            }
+            ui.checkbox(&mut self.read_steps, "I have saved the recovery steps on another device");
+            ui.horizontal(|ui| {
+                ui.label("Type INSTALL:");
+                ui.text_edit_singleline(&mut self.typed);
+            });
+            let ok = self.read_steps && self.typed == "INSTALL";
+            if ui.add_enabled(ok, egui::Button::new("Install (asks for admin password)")).clicked() {
+                self.typed.clear();
+                self.job = Some(fw_job("install", ui.ctx().clone()));
+            }
+        }
+        if st.state != firmware::State::NotInstalled
+            && ui.button("Uninstall, back to stock firmware (asks for admin password)").clicked()
+        {
+            self.job = Some(fw_job("uninstall", ui.ctx().clone()));
+        }
+        ui.collapsing("AMD firmware licence", |ui| ui.label(firmware::LICENSE));
+    }
 }
 
 impl App {
@@ -163,11 +240,16 @@ impl eframe::App for App {
                 if ui.button("Connect to real card (reads + page selects)").clicked() {
                     self.connect(false, ctx);
                 }
+                ui.toggle_value(&mut self.show_settings, "Settings");
                 ui.label(match self.gpu {
                     Some(g) => format!("{g}, {}, read-only", if self.sim { "SIMULATED" } else { "real card" }),
                     None => "not connected".into(),
                 });
             });
+            if self.show_settings {
+                egui::ScrollArea::vertical().show(ui, |ui| self.fw.ui(ui));
+                return;
+            }
             if let Some(e) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }

@@ -79,3 +79,12 @@ cargo run --release --features gui --bin rgt-gui
 Starts on the simulated card. Shows settings and telemetry and previews changes against the limits. It opens the
 bus read-only and cannot write settings. Connecting to the real card is a button; paged reads write page selects.
 Not done yet: graphs, profiles, writing, stock IGain correction. Not yet run on a real card.
+
+## Compatible firmware (Settings tab, or `rgt firmware ...`)
+
+Offered only on the tested GPU (1002:744c rev c8) on mkinitcpio systems with zstd firmware. Files are bundled
+unmodified with AMD's licence and pinned by SHA-256. Stock files are never touched, foreign files are never
+overwritten, and a failed boot-image rebuild is undone. Limine systems use `limine-mkinitcpio`.
+The override applies to every kernel: mkinitcpio does not search `updates/<kernel>/`, so a per-kernel override would
+not reach early boot. The installer has only been tested in temporary directories. pkexec runs `rgt` from wherever
+it is, so install it root-owned before giving it to others.

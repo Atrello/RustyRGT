@@ -3,6 +3,7 @@
 //! back up first, ask for confirmation, verify every write, and roll back
 //! on failure.
 
+use rgt::firmware;
 use rgt::gpu::{self, GpuType, Kind, Rail, Setting};
 use rgt::i2c::{self, Bus, LinuxBus, SimBus};
 use rgt::pmbus;
@@ -35,6 +36,10 @@ Commands that change the card (preview only unless --write):
   restore [FILE] [--write] [--yes]   default: this card's saved stock values
   stock save                   save stock values once, right after a full
                                power-off and before any tuning
+
+Firmware override (see README; install and uninstall need root):
+  firmware status | recovery | license
+  firmware install | uninstall [--yes]
 
 Options:
   --bus N    use /dev/i2c-N instead of finding 'AMDGPU SMU 0'
@@ -364,9 +369,58 @@ fn change<B: Bus>(t: &mut Tuner<B>, o: &Opts, changes: Vec<Change>, cautions: Ve
     }
 }
 
+extern "C" {
+    fn geteuid() -> u32;
+}
+
+fn cmd_firmware(o: &Opts) {
+    let sys = firmware::Sys::real();
+    let exe = std::env::current_exe().unwrap_or_else(|_| "rgt".into());
+    let sub = o.args.get(1).map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            let s = sys.status();
+            let hex = |v: Option<u32>| v.map_or("unknown".into(), |v| format!("0x{v:08x}"));
+            println!("override files: {:?}", s.state);
+            println!("loaded SMU {} SOS {} ({})", hex(s.loaded_smu), hex(s.loaded_sos),
+                if s.active() { "compatible firmware is running" } else { "not the override" });
+            match s.eligible {
+                Ok(()) => println!("this system: supported"),
+                Err(e) => println!("this system: not supported: {e}"),
+            }
+        }
+        "recovery" => println!("{}", firmware::recovery(&exe)),
+        "license" => println!("{}", firmware::LICENSE),
+        "install" | "uninstall" => {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            if unsafe { geteuid() } != 0 {
+                die("this needs root: run it with sudo");
+            }
+            let install = sub == "install";
+            if install {
+                println!("{}\n\n{}", firmware::RISKS, firmware::recovery(&exe));
+            }
+            if !o.yes && !confirm("") {
+                println!("Cancelled. Nothing was changed.");
+                return;
+            }
+            let mut rb = firmware::run_rebuild;
+            let r = if install { sys.install(&mut rb) } else { sys.uninstall(&mut rb) };
+            match r {
+                Ok(()) => println!("Done. Reboot to load the {} firmware.", if install { "compatible" } else { "stock" }),
+                Err(e) => die(&e),
+            }
+        }
+        _ => die("usage: rgt firmware status|install|uninstall|recovery|license"),
+    }
+}
+
 fn main() {
     let o = parse_args();
     stop::install();
+    if o.args.first().is_some_and(|a| a == "firmware") {
+        return cmd_firmware(&o);
+    }
     if o.sim {
         eprintln!("Using a SIMULATED RDNA3 card. Nothing touches hardware.");
         run(&o, SimBus::rdna3(), Some("sim".into()));
