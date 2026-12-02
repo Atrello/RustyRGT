@@ -1,9 +1,8 @@
 [package]
 name = "rgt-rs"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
 description = "RDNA GPU Tuner (RGT), Rust port with a safety-first I2C layer"
-license = "MIT"
 
 [lib]
 name = "rgt"

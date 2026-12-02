@@ -8,6 +8,8 @@ profile and backup JSON files.
 **Status:** full port of RGT.py 1.2.8-alpha (CLI and GUI). Tested on a simulated card and, for reading only, a
 7900 XTX. It has never written to a real card. `--write` in the CLI and Write in the GUI do write.
 
+**Early version (0.1.0-alpha.1): you can damage your GPU with it.**
+
 ## Build and run
 
 ```bash
